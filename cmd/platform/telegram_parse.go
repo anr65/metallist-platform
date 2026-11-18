@@ -290,6 +290,40 @@ func telegramMoney(cents int64) string {
 	return fmt.Sprintf("%s%s,%02d ₽", sign, strings.Join(groups, " "), magnitude%100)
 }
 
+const telegramSalaryFormat = "Формат: зп 50000 комментарий. Каждую зарплату пишите с новой строки, начиная с «зп»."
+
+func telegramParseSalaries(message, custodian string) ([]M, int64, error) {
+	var items []M
+	var total int64
+	for i, line := range strings.Split(message, "\n") {
+		line = strings.TrimSpace(line)
+		words := strings.Fields(line)
+		if len(words) == 0 {
+			continue
+		}
+		if len(items) == telegramBatchLimit {
+			return nil, 0, fmt.Errorf("За один раз можно добавить не более %d зарплат", telegramBatchLimit)
+		}
+		if telegramCommand(words[0]) != "зп" {
+			return nil, 0, telegramRowInputError("salary", i+1, telegramFieldError("salary", "format", "invalid_format", telegramSalaryFormat))
+		}
+		item, err := telegramSalary(line[len(words[0]):], custodian)
+		if err != nil {
+			return nil, 0, telegramRowInputError("salary", i+1, err)
+		}
+		amount := item["amount_cents"].(int64)
+		if amount > math.MaxInt64-total {
+			return nil, 0, telegramRowInputError("salary", i+1, telegramFieldError("salary", "amount", "total_overflow", "общая сумма зарплат слишком велика"))
+		}
+		total += amount
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return nil, 0, errors.New(telegramSalaryFormat)
+	}
+	return items, total, nil
+}
+
 // Salary uses the author's cash, never a card or a caller-supplied custodian.
 func telegramSalary(args, custodian string) (M, error) {
 	words := strings.Fields(args)

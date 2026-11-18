@@ -203,22 +203,32 @@ func (a *App) telegramValidateConfirmation(tx *sql.Tx, u telegramActor, kind str
 	if e != nil {
 		return errors.New("Список расходов повреждён")
 	}
-	if len(items) == 1 && str(items[0], "source_kind") == "cash" {
-		item := items[0]
-		validCategory := str(item, "category") == "salary" && strings.TrimSpace(str(item, "comment")) != ""
-		if p["telegram_cash_expense"] == true {
-			validCategory = telegramCashExpenseCategory(str(item, "category"))
-		}
-		if !validCategory || str(item, "source_id") != currentCustodian || str(item, "card_id") != "" {
-			return errors.New("Источник или категория расхода изменились")
-		}
+	if str(items[0], "source_kind") == "cash" {
 		var custodianKind string
 		if e = tx.QueryRow("SELECT kind FROM custodians WHERE id=$1 AND active", currentCustodian).Scan(&custodianKind); e != nil || custodianKind != role {
 			return errors.New("Ответственный за наличные недоступен")
 		}
-		itemAmount, err := telegramInt(item["amount_cents"])
+		cashExpense := p["telegram_cash_expense"] == true
+		if cashExpense && len(items) != 1 {
+			return errors.New("Наличный расход должен содержать одну позицию")
+		}
+		var total int64
+		for _, item := range items {
+			validCategory := str(item, "category") == "salary" && strings.TrimSpace(str(item, "comment")) != ""
+			if cashExpense {
+				validCategory = telegramCashExpenseCategory(str(item, "category"))
+			}
+			if str(item, "source_kind") != "cash" || !validCategory || str(item, "source_id") != currentCustodian || str(item, "card_id") != "" {
+				return errors.New("Источник или категория расхода изменились")
+			}
+			amount, err := telegramInt(item["amount_cents"])
+			if err != nil || amount <= 0 || amount > math.MaxInt64-total {
+				return errors.New("Сумма расхода изменилась")
+			}
+			total += amount
+		}
 		claimed, claimErr := telegramInt(p["amount_cents"])
-		if err != nil || claimErr != nil || itemAmount <= 0 || itemAmount != claimed {
+		if claimErr != nil || total != claimed {
 			return errors.New("Сумма расхода изменилась")
 		}
 		return nil
@@ -266,18 +276,34 @@ func (a *App) telegramExpenseLines(tx *sql.Tx, p M, expectedTotal int64) ([]Post
 		return nil, e
 	}
 	lines := make([]Posting, 0, len(items)*2)
+	var cashLines []Posting
+	if str(items[0], "source_kind") == "cash" {
+		// Confirmation has checked that all items use the same category and cash
+		// source. Check available cash against the batch total before posting.
+		cashLines, e = a.eventLines(tx, "expense", items[0], expectedTotal)
+		if e != nil {
+			return nil, e
+		}
+	}
 	var total int64
 	for _, item := range items {
 		itemAmount, err := telegramInt(item["amount_cents"])
 		if err != nil || itemAmount <= 0 || itemAmount > math.MaxInt64-total {
 			return nil, errors.New("сумма расхода некорректна")
 		}
-		itemLines, err := a.eventLinesWithCardOverdraft(tx, "expense", item, itemAmount, true)
-		if err != nil {
-			return nil, err
+		if cashLines != nil {
+			for _, line := range cashLines {
+				line.Amount = itemAmount
+				lines = append(lines, line)
+			}
+		} else {
+			itemLines, err := a.eventLinesWithCardOverdraft(tx, "expense", item, itemAmount, true)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, itemLines...)
 		}
 		total += itemAmount
-		lines = append(lines, itemLines...)
 	}
 	if total != expectedTotal {
 		return nil, errors.New("общая сумма расходов изменилась")

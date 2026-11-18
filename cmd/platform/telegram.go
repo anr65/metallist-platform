@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 type telegramMessage struct {
@@ -286,13 +287,14 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 		return a.telegramReply(message.Chat.ID, "Ввод отменён. Обычные сообщения больше не обрабатываются.", nil)
 	}
 	if command == "start" {
+		salaryHelp := "\n\nЗарплаты можно отправить одним сообщением, по одной в строке:\nзп 50000 За октябрь\nзп 25000 За ноябрь"
 		if u.Role == "collector" && u.CustodianID == telegramTonyCustodianID {
-			return a.telegramReply(message.Chat.ID, "Передача главному администратору: /handover 100000. После вашего подтверждения вся сумма сразу поступит главному администратору. Также доступны /cards_balance, /my_balance, /withdraw, /expense, /cashexpense, /transfer, /card_status, /block_card и /cancel. Для зарплаты: зп 50000 комментарий.", nil)
+			return a.telegramReply(message.Chat.ID, "Передача главному администратору: /handover 100000. После вашего подтверждения вся сумма сразу поступит главному администратору. Также доступны /cards_balance, /my_balance, /withdraw, /expense, /cashexpense, /transfer, /card_status, /block_card и /cancel."+salaryHelp, nil)
 		}
 		if telegramFieldRole(u.Role) {
-			return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Сборщику также доступен /transfer для перевода наличных другому сборщику. Для зарплаты: зп 50000 комментарий. Чтобы выйти из ввода, отправьте /cancel.", nil)
+			return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Сборщику также доступен /transfer для перевода наличных другому сборщику. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
 		}
-		return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Для снятия: 0000 100к/200. Для расходов: по одной строке вида 0000 прогрев 230 или несколько строк сразу. Для зарплаты: зп 50000 комментарий. Чтобы выйти из ввода, отправьте /cancel.", nil)
+		return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Для снятия: 0000 100к/200. Для расходов: по одной строке вида 0000 прогрев 230 или несколько строк сразу. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
 	}
 	if strings.HasPrefix(words[0], "/") && (command == "card_status" || command == "block_card") {
 		return a.telegramCardStatusInput(u, message, updateID, command)
@@ -306,7 +308,7 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 	args := ""
 	if command == "зп" {
 		command = "salary"
-		args = strings.TrimSpace(text[len(words[0]):])
+		args = message.Text
 	} else if strings.HasPrefix(words[0], "/") {
 		if command != "withdraw" && command != "expense" && command != "transfer" {
 			return errors.New("Доступны команды /start, /cards_balance, /my_balance, /expense, /cashexpense, /withdraw, /transfer, /handover и /cancel")
@@ -334,9 +336,6 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 	}
 	if command == "transfer" && u.Role != "collector" {
 		return errors.New("Перевод доступен только сборщику")
-	}
-	if command == "salary" && args == "" {
-		return errors.New("Формат: зп 50000 комментарий")
 	}
 	if args == "" {
 		_, e := a.db.Exec("INSERT INTO telegram_dialogs(user_id,command,expires_at) VALUES($1,$2,now()+interval '10 minutes') ON CONFLICT(user_id) DO UPDATE SET command=EXCLUDED.command,expires_at=EXCLUDED.expires_at,updated_at=now(),context='{}'::jsonb", u.ID, command)
@@ -409,14 +408,24 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 		payload["to_custodian_id"] = recipient.ID
 		payload["to_custodian_name"] = name
 	} else if command == "salary" {
-		item, err := telegramSalary(args, u.CustodianID)
+		items, total, err := telegramParseSalaries(args, u.CustodianID)
 		if err != nil {
 			return err
 		}
-		for key, value := range item {
-			payload[key] = value
+		heading, details := telegramCashExpensePreview(u.Name, items, total)
+		if len(utf16.Encode([]rune(heading+"\n\n"+details))) > 4096 {
+			return telegramFieldError("salary", "format", "preview_too_long", "Предпросмотр не помещается в сообщение. Сократите комментарии или разделите зарплаты на несколько сообщений")
 		}
-		payload["expense_items"] = []M{item}
+		payload["telegram_raw"] = message.Text
+		payload["source_kind"] = "cash"
+		payload["source_id"] = u.CustodianID
+		payload["category"] = "salary"
+		if len(items) == 1 {
+			payload["comment"] = items[0]["comment"]
+		}
+		payload["amount"] = rub(total)
+		payload["amount_cents"] = total
+		payload["expense_items"] = items
 	} else if command == "withdraw" {
 		intents, e := a.telegramParseWithdrawals(u, args)
 		if e != nil {
@@ -550,9 +559,8 @@ func (a *App) telegramSendPreview(draftID string, chat int64, p M) error {
 	} else if str(p, "to_custodian_id") != "" {
 		heading = "Подтвердите перевод наличных"
 		details = "Отправитель: " + actor + "\nПолучатель: " + str(p, "to_custodian_name") + "\nСумма: " + telegramMoney(amountCents) + "\nПосле вашего подтверждения сумма будет зарезервирована до подтверждения получателем или главным администратором."
-	} else if itemsErr == nil && len(items) == 1 && str(items[0], "source_kind") == "cash" {
-		heading = "Подтвердите расход «" + telegramCategoryName(str(items[0], "category")) + "»"
-		details = "Автор: " + actor + "\nИсточник: наличные автора\nСумма: " + telegramMoney(amountCents) + "\nКомментарий: " + str(items[0], "comment")
+	} else if itemsErr == nil && str(items[0], "source_kind") == "cash" {
+		heading, details = telegramCashExpensePreview(actor, items, amountCents)
 	} else if itemsErr == nil && len(items) == 1 {
 		itemAmount, _ := telegramInt(items[0]["amount_cents"])
 		heading = "Подтвердите расход по карте"
@@ -605,6 +613,21 @@ func (a *App) telegramSendPreview(draftID string, chat int64, p M) error {
 	}
 	_ = a.telegramCleanupPrompts(10)
 	return nil
+}
+
+func telegramCashExpensePreview(actor string, items []M, total int64) (string, string) {
+	source := "Автор: " + actor + "\nИсточник: наличные автора"
+	if len(items) == 1 {
+		item := items[0]
+		heading := "Подтвердите расход «" + telegramCategoryName(str(item, "category")) + "»"
+		return heading, source + "\nСумма: " + telegramMoney(total) + "\nКомментарий: " + str(item, "comment")
+	}
+	lines := []string{source}
+	for i, item := range items {
+		amount, _ := telegramInt(item["amount_cents"])
+		lines = append(lines, fmt.Sprintf("%d. %s · %s", i+1, telegramMoney(amount), str(item, "comment")))
+	}
+	return "Подтвердите зарплаты", strings.Join(append(lines, "", "Итого: "+telegramMoney(total)), "\n")
 }
 
 func telegramInt(v interface{}) (int64, error) {
