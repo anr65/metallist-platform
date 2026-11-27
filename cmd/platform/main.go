@@ -275,6 +275,8 @@ func main() {
 	mux.HandleFunc("/api/payment-request/update", app.auth(app.updatePaymentRequest))
 	mux.HandleFunc("/api/payment-request/delete", app.auth(app.deletePaymentRequest))
 	mux.HandleFunc("/api/payment-request/next-reference", app.auth(app.paymentRequestNextReference))
+	mux.HandleFunc("/api/payment-request/suggest-cards", app.auth(app.suggestRequestCards))
+	mux.HandleFunc("/api/payment-request/card-stats", app.auth(app.requestCardStats))
 	mux.HandleFunc("/api/payment-contacts", app.auth(app.paymentContacts))
 	mux.HandleFunc("/api/payment-requests", app.auth(app.paymentRequests))
 	mux.HandleFunc("/api/payment-request", app.auth(app.paymentRequest))

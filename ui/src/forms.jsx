@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox';
 import { get, PageState, Status } from './pages';
@@ -377,6 +378,46 @@ function ContactCombobox({ kind, value, onValueChange, onContactSelect }) {
   return <Combobox items={result.items} filter={null} open={open} onOpenChange={nextOpen => { setOpen(nextOpen); if (nextOpen) { setPage(1); setResult({ items: [], total: 0, has_more: false }); } }} inputValue={query} onInputValueChange={(next, details) => { if (details.reason === 'input-clear') { details.cancel(); return; } setQuery(next); onValueChange(next); setPage(1); setResult({ items: [], total: 0, has_more: false }); }} onValueChange={contact => { if (contact) choose(contact); }} itemToStringLabel={displayValue} itemToStringValue={displayValue} isItemEqualToValue={(item, selected) => item.id === selected.id}><ComboboxInput aria-label={label} className="h-11 w-full bg-white/60" placeholder={kind === 'name' ? 'Введите или выберите ФИО' : 'Введите или выберите телефон'} /><ComboboxContent>{loading && page === 1 ? <div className="flex items-center justify-center gap-2 py-7 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />Поиск…</div> : <><ComboboxEmpty>{query ? 'Совпадений нет. Введённое значение можно сохранить.' : 'Контактов пока нет.'}</ComboboxEmpty><ComboboxList>{(contact, index) => <ComboboxItem key={contact.id} ref={index === result.items.length - 1 ? lastItemRef : undefined} value={contact} className="py-2.5"><span className="min-w-0"><strong className="block truncate font-medium">{contact.full_name}</strong><small className="block font-mono text-muted-foreground">{contact.phone}</small></span></ComboboxItem>}</ComboboxList></>}<div className="flex min-h-9 items-center justify-between border-t px-3 py-2"><span className="text-[11px] text-muted-foreground">{result.total ? `Показано ${result.items.length} из ${result.total}` : '0 записей'}</span>{loading && page > 1 && <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />Загружаем ещё…</span>}</div></ComboboxContent></Combobox>;
 }
 
+const usageMoney = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usageDate = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' });
+function plural(n, one, few, many) { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? few : many; }
+function CardUsage({ stats, watch, merchantName }) {
+  if (!stats) return <p className="card-usage card-usage--empty">Пополнений по карте ещё не было.</p>;
+  const turnover = Number(stats.turnover), scale = watch * 1.5, filled = Math.min(turnover / scale, 1), over = turnover >= watch;
+  const last = stats.last_payment ? usageDate.format(new Date(stats.last_payment + 'T12:00:00')) : '';
+  return <dl className="card-usage">
+    <div className="card-usage__turnover">
+      <dt>Пополнено{last && <span className="card-usage__hint">, последнее {last}</span>}</dt>
+      <dd className="card-usage__number">{usageMoney.format(turnover)}</dd>
+      <div className="card-usage__meter" role="img" aria-label={`${usageMoney.format(turnover)} из порога ${usageMoney.format(watch)}`} data-over={over || undefined}>
+        <span className="card-usage__fill" style={{ width: `${filled * 100}%` }} />
+        <span className="card-usage__mark" style={{ left: `${100 / 1.5}%` }} title={`Порог внимания ${usageMoney.format(watch)}`} />
+      </div>
+    </div>
+    <div><dt>Платежей</dt><dd className="card-usage__number">{stats.payments}</dd></div>
+    <div><dt>Контрагентов</dt><dd className="card-usage__number">{stats.counterparties}</dd></div>
+    <div><dt>{merchantName}</dt><dd className="card-usage__merchant" data-known={stats.merchant_payments > 0 || undefined}>{stats.merchant_payments > 0 ? `Уже принимала, ${stats.merchant_payments} ${plural(stats.merchant_payments, 'платёж', 'платежа', 'платежей')}` : 'Не принимала'}</dd></div>
+  </dl>;
+}
+function RequestUsageSummary({ rows, stats, merchantName }) {
+  const chosen = rows.filter(row => row.card_id);
+  const used = chosen.map(row => stats[row.card_id]).filter(Boolean);
+  const turnover = used.reduce((sum, item) => sum + Number(item.turnover), 0);
+  const payments = used.reduce((sum, item) => sum + item.payments, 0);
+  const fresh = chosen.length - used.filter(item => item.merchant_payments > 0).length;
+  return <dl className="request-usage">
+    <div><dt>Пополнено по выбранным</dt><dd className="card-usage__number">{usageMoney.format(turnover)}</dd></div>
+    <div><dt>Платежей</dt><dd className="card-usage__number">{payments}</dd></div>
+    <div><dt>Новых для {merchantName}</dt><dd className="card-usage__number">{fresh} из {chosen.length}</dd></div>
+  </dl>;
+}
+const riskLabels = { low: ['Низкий риск', 'secondary'], medium: ['Средний риск', 'outline'], high: ['Повышенный риск', 'destructive'] };
+function RiskBadge({ row }) {
+  const [label, variant] = riskLabels[row.risk] || riskLabels.medium;
+  const detail = row.reasons?.length ? row.reasons.join(', ') : 'нет недавних оплат и признаков риска';
+  return <><Badge variant={variant}>{label}</Badge><span className="text-xs text-muted-foreground">{detail}</span></>;
+}
+
 function CardCombobox({ cards, value, usedCards, onValueChange, searchSource = 'catalog/request_cards' }) {
   const available = cards.filter(card => card.id === value || !usedCards.has(card.id));
   return <Select searchSource={searchSource} value={value} onValueChange={onValueChange}>
@@ -444,14 +485,30 @@ export function PaymentRequests({ role, route = "requests", onNavigate = () => {
   const editRow = (key, changes) => setDraftRows(current => current.map(row => row.key === key ? { ...row, ...changes } : row));
   const usedCards = new Set(draftRows.map(row => row.card_id).filter(Boolean));
   const selectedCardCount = usedCards.size;
-  function generateRows() {
+  const [suggestNote, setSuggestNote] = useState(''), [suggesting, setSuggesting] = useState(false);
+  const [cardStats, setCardStats] = useState(null);
+  useEffect(() => {
+    if (!canCreate || route !== 'requests/new') return;
+    let live = true;
+    get('/api/payment-request/card-stats' + (merchant ? '?merchant_id=' + encodeURIComponent(merchant) : '')).then(result => { if (live) setCardStats(result); }).catch(() => { if (live) setCardStats(null); });
+    return () => { live = false; };
+  }, [merchant, route]);
+  const merchantName = data?.catalog.merchants?.find(x => x.id === merchant)?.name || 'мерчанта';
+  async function generateRows() {
     const quantity = Number(count);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 500) {
       setError('Укажите количество карт от 1 до 500.'); return;
     }
-    if (quantity > cards.length) { setError(`Для ${quantity} строк нужно столько же разных активных карт. Доступно с полным номером: ${cards.length}.`); return; }
-    setDraftRows(Array.from({ length: quantity }, (_, index) => ({ ...blankRow(), card_id: cards[index].id })));
-    setError(''); setShowAuto(false);
+    setSuggesting(true); setError(''); setSuggestNote('');
+    try {
+      const result = await get('/api/payment-request/suggest-cards?count=' + quantity);
+      if (!result.items.length) { setError(`Нет карт с допустимой нагрузкой: у ${result.skipped_recent} карт уже ${result.weekly_cap} и больше оплат за 7 дней. Добавьте карты вручную.`); return; }
+      setDraftRows(result.items.map(item => ({ ...blankRow(), card_id: item.id, full_name: item.full_name || '', phone: item.phone || '', risk: item.risk, reasons: item.reasons || [] })));
+      const notes = [];
+      if (result.items.length < quantity) notes.push(`Подобрано ${result.items.length} из ${quantity}: остальные карты перегружены или недоступны. Недостающие добавьте вручную.`);
+      if (result.skipped_recent) notes.push(`Пропущено карт с ${result.weekly_cap}+ оплатами за 7 дней: ${result.skipped_recent}.`);
+      setSuggestNote(notes.join(' ')); setShowAuto(false);
+    } catch (e) { setError(userError(e)); } finally { setSuggesting(false); }
   }
   async function open(item) { setSelected(item); setEditTitle(item.title || item.external_ref); setRows([]); setEditing(false); setError(''); setMessage(''); try { const loaded = await get('/api/payment-request/rows?id=' + encodeURIComponent(item.id)); setRows(loaded); setEditRows(loaded.map(row => ({ key: crypto.randomUUID(), card_id: row.card_id || '', full_name: row.contact_name, phone: row.contact_phone }))); } catch (e) { setError(userError(e)); } }
   async function saveEdit(event) {
@@ -531,8 +588,8 @@ export function PaymentRequests({ role, route = "requests", onNavigate = () => {
       <label className="grid gap-2 text-sm font-medium md:col-span-2">Название<Input value={title} onChange={e => setTitle(e.target.value)} maxLength="120" placeholder="Например, карты к оплате на четверг" /><small className="font-normal text-muted-foreground">Если оставить пустым, названием станет номер запроса.</small></label>
       <div className="md:col-span-2 rounded-2xl border p-4"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold">Контакты получателей</h2><Button type="button" disabled={draftRows.length >= 500} onClick={() => setDraftRows(x => [...x, blankRow()])}>Добавить реквизит +</Button></div>
       {!cards.length && <p className="mt-4 text-sm text-muted-foreground">Нет карт с сохранёнными полными номерами.</p>}
-      <div className="mt-4 grid gap-3">{draftRows.map((row,index) => <div key={row.key} className="grid gap-3 rounded-xl border p-4"><div className="flex items-center justify-between gap-2"><strong>Реквизит {index+1}</strong><Button type="button" variant="outline" onClick={() => setDraftRows(x => x.filter(y => y.key !== row.key))}>Удалить строку</Button></div><div className="grid gap-3 md:grid-cols-3"><label className="grid gap-2 text-sm font-medium">Карта<CardCombobox cards={cards} value={row.card_id} usedCards={usedCards} onValueChange={value => editRow(row.key,{card_id:value})} /></label><label className="grid gap-2 text-sm font-medium">ФИО<ContactCombobox kind="name" value={row.full_name} onValueChange={value => editRow(row.key,{full_name:value})} onContactSelect={contact => editRow(row.key,{full_name:contact.full_name,phone:contact.phone})} /></label><label className="grid gap-2 text-sm font-medium">Телефон<ContactCombobox kind="phone" value={row.phone} onValueChange={value => editRow(row.key,{phone:value})} onContactSelect={contact => editRow(row.key,{full_name:contact.full_name,phone:contact.phone})} /></label></div></div>)}</div><p className="mt-3 text-sm text-muted-foreground">Выбрано карт: {selectedCardCount} из {draftRows.length}</p></div>
-      <div className="md:col-span-2 rounded-2xl border p-4"><Button type="button" variant="outline" onClick={() => setShowAuto(x => !x)}>Подобрать карты по количеству</Button>{showAuto && <div className="mt-4 grid gap-3"><p className="text-sm text-muted-foreground">Подбор заменит текущие строки и не учитывает исторические обороты. Проверьте каждую строку.</p><label className="grid gap-2 text-sm font-medium">Сколько карт<Input type="number" min="1" max="500" value={count} onChange={e => setCount(e.target.value)} /></label><Button type="button" className="w-fit" onClick={generateRows}>Сформировать строки</Button></div>}</div>
+      <div className="mt-4 grid gap-3">{draftRows.map((row,index) => <div key={row.key} className="grid gap-3 rounded-xl border p-4"><div className="flex items-center justify-between gap-2"><span className="flex flex-wrap items-center gap-2"><strong>Реквизит {index+1}</strong>{row.risk && <RiskBadge row={row} />}</span><Button type="button" variant="outline" onClick={() => setDraftRows(x => x.filter(y => y.key !== row.key))}>Удалить строку</Button></div><div className="grid gap-3 md:grid-cols-3"><label className="grid gap-2 text-sm font-medium">Карта<CardCombobox cards={cards} value={row.card_id} usedCards={usedCards} onValueChange={value => editRow(row.key,{card_id:value,risk:'',reasons:[]})} /></label><label className="grid gap-2 text-sm font-medium">ФИО<ContactCombobox kind="name" value={row.full_name} onValueChange={value => editRow(row.key,{full_name:value})} onContactSelect={contact => editRow(row.key,{full_name:contact.full_name,phone:contact.phone})} /></label><label className="grid gap-2 text-sm font-medium">Телефон<ContactCombobox kind="phone" value={row.phone} onValueChange={value => editRow(row.key,{phone:value})} onContactSelect={contact => editRow(row.key,{full_name:contact.full_name,phone:contact.phone})} /></label></div>{row.card_id && cardStats && <CardUsage stats={cardStats.cards[row.card_id]} watch={cardStats.turnover_watch} merchantName={merchantName} />}</div>)}</div><p className="mt-3 text-sm text-muted-foreground">Выбрано карт: {selectedCardCount} из {draftRows.length}</p>{cardStats && selectedCardCount > 0 && <RequestUsageSummary rows={draftRows} stats={cardStats.cards} merchantName={merchantName} />}</div>
+      <div className="md:col-span-2 rounded-2xl border p-4"><Button type="button" variant="outline" onClick={() => setShowAuto(x => !x)}>Подобрать карты по количеству</Button>{showAuto && <div className="mt-4 grid gap-3"><p className="text-sm text-muted-foreground">Подбор заменит текущие строки. Сначала идут карты с меньшим риском блокировки: учитываются банк, оплаты за последние 7 дней вместе с открытыми запросами и накопленный оборот. Карты с 2 и более оплатами за неделю пропускаются, банки чередуются. Это рекомендация — проверьте каждую строку.</p><label className="grid gap-2 text-sm font-medium">Сколько карт<Input type="number" min="1" max="500" value={count} onChange={e => setCount(e.target.value)} /></label><Button type="button" className="w-fit" disabled={suggesting} onClick={generateRows}>{suggesting ? 'Подбор…' : 'Сформировать строки'}</Button></div>}{suggestNote && <p className="mt-3 text-sm text-muted-foreground" role="status">{suggestNote}</p>}</div>
       <div className="md:col-span-2"><Message error={error} /><Button className="mt-4" type="submit" disabled={busy || !draftRows.length}>{busy ? 'Создание…' : 'Создать запрос'}</Button></div>
     </form> : <p>Загрузка…</p>}</CardContent></Card>
   </PageState>;
