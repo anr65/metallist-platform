@@ -143,3 +143,4 @@
 - [ADR-0004: Source → Business → Ledger](decisions/ADR-0004-three-layer-model.md)
 
 - [Релиз истории операций по карте](operations/card-history-release.md).
+- [Замена BIN-заглушек банков на банки НСПК](operations/bin-placeholder-banks-20261127.md).
