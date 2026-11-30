@@ -30,8 +30,10 @@ func TestSuggestRequestCardsRanksByBlockRisk(t *testing.T) {
 		if err := savePAN(cardID, "111111000000"+last4); err != nil {
 			t.Fatal(err)
 		}
+		exec("INSERT INTO audit_events(id,at,channel,action,object_type,object_id,outcome) VALUES($1,now()-interval '1 day','web','catalog_create','card',$2,'success')", id(), cardID)
 		return cardID
 	}
+	exec("INSERT INTO audit_events(id,at,channel,action,object_type,object_id,outcome) VALUES($1,now()-interval '1 day','web','catalog_create','card',$2,'success')", id(), fixtureCard)
 	payments := map[string][]struct {
 		cents int64
 		date  time.Time
@@ -206,4 +208,167 @@ func toStrings(v interface{}) []string {
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+func TestSuggestSkipsStaleUsedLiveAndBankLimitedCards(t *testing.T) {
+	a := testApp(t)
+	chief, merchant, _, _ := fixtures(t, a)
+	exec := func(q string, args ...interface{}) {
+		t.Helper()
+		if _, err := a.db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec("UPDATE cards SET status='retired'") // fixture card is out of the way
+	bank, limited := id(), id()
+	exec("INSERT INTO banks(id,code,name) VALUES($1,'FRESH','Банк свежих карт'),($2,'LIM','Банк с лимитом')", bank, limited)
+	n := 0
+	card := func(bankID string, ageDays int, live bool) string {
+		t.Helper()
+		n++
+		cardID, last4 := id(), strings.Repeat("0", 4-len(itoa(n)))+itoa(n)
+		exec("INSERT INTO cards(id,bank_id,owner_label,mask,last4,live) VALUES($1,$2,'Синтетика',$3,$4,$5)", cardID, bankID, "222222******"+last4, last4, live)
+		if err := savePAN(cardID, "222222000000"+last4); err != nil {
+			t.Fatal(err)
+		}
+		exec("INSERT INTO audit_events(id,at,channel,action,object_type,object_id,outcome) VALUES($1,now()-make_interval(days=>$3),'web','catalog_create','card',$2,'success')", id(), cardID, ageDays)
+		return cardID
+	}
+	pay := func(cardID string, cents int64, daysAgo int) {
+		t.Helper()
+		source, rid := id(), id()
+		exec("INSERT INTO source_documents(id,kind,filename,sha256,media_type,byte_size,storage_path,uploader_id) VALUES($1::uuid,'manual','synthetic',$1::text,'application/json',0,'synthetic',$2)", source, chief.ID)
+		exec("INSERT INTO registries(id,merchant_id,source_id,external_ref,status,total_cents,payment_date) VALUES($1,$2,$3,$4,'posted',$5,current_date-$6::int)", rid, merchant, source, "FR-"+rid, cents, daysAgo)
+		exec("INSERT INTO registry_rows(id,registry_id,row_no,raw,card_id,amount_cents) VALUES($1,$2,1,'{}',$3,$4)", id(), rid, cardID, cents)
+	}
+	post := func(cardID, event, side string, cents int64, reversalOf interface{}) string {
+		t.Helper()
+		entry := id()
+		exec("INSERT INTO journal_entries(id,event_type,event_id,occurred_at,recognition_at,actor_id,idempotency_key,reversal_of) VALUES($1::uuid,$2,$1::uuid,now(),now(),$3,$5,$4)", entry, event, chief.ID, reversalOf, "test-"+entry)
+		other := map[string]string{"debit": "credit", "credit": "debit"}[side]
+		exec("INSERT INTO postings(id,entry_id,account,side,amount_cents,card_id) VALUES($1,$3,'1100',$4,$5,$6),($2,$3,'3100',$7,$5,NULL)", id(), id(), entry, side, cents, cardID, other)
+		return entry
+	}
+	fresh := card(bank, 1, false)
+	older := card(bank, 8, false)
+	staleNew := card(bank, 20, false) // added 20 days ago, never used
+	staleUsed := card(bank, 30, false)
+	pay(staleUsed, 24000000, 15) // last use 15 days ago
+	recentUse := card(bank, 30, false)
+	pay(recentUse, 24000000, 3) // old card, used 3 days ago: still in circulation
+	liveNew := card(bank, 2, true)
+	liveUsed := card(bank, 2, true)
+	pay(liveUsed, 24000000, 1)
+	liveRequested := card(bank, 2, true)
+	contact := id()
+	exec("INSERT INTO payment_contacts(id,full_name,phone,created_by) VALUES($1,'Синтетический Контакт','+79990000002',$2)", contact, chief.ID)
+	if code, out := req(t, a.createPaymentRequest, chief, M{"external_ref": "LIVE-OPEN", "mode": "cards", "merchant_id": merchant, "rows": []M{{"card_id": liveRequested, "contact_id": contact}}}); code != 201 {
+		t.Fatal(code, out)
+	}
+	roomy := card(limited, 1, false)
+	tight := card(limited, 1, false)
+	// 300 000 ₽ limit: tight withdrew 100 000 this month and holds 0, so only 200 000 left.
+	post(tight, "registry", "debit", 10000000, nil)
+	w1 := post(tight, "withdrawal", "credit", 15000000, nil)
+	post(tight, "reversal", "debit", 5000000, w1) // a reversed part frees the limit again
+
+	limitCall := func(u User, body M) int {
+		code, _ := req(t, a.bankWithdrawalLimit, u, body)
+		return code
+	}
+	if limitCall(User{ID: chief.ID, Role: "accountant"}, M{"bank_id": limited, "limit": "300000"}) != 403 {
+		t.Fatal("accountant set bank limit")
+	}
+	for _, bad := range []string{"0", "-5", "abc", "1,234"} {
+		if limitCall(chief, M{"bank_id": limited, "limit": bad}) != 400 {
+			t.Fatal("bad limit accepted", bad)
+		}
+	}
+	if limitCall(User{ID: chief.ID, Role: "operator"}, M{"bank_id": limited, "limit": "300 000"}) != 200 {
+		t.Fatal("operator could not set limit")
+	}
+	var limitCents int64
+	if err := a.db.QueryRow("SELECT withdrawal_limit_cents FROM banks WHERE id=$1", limited).Scan(&limitCents); err != nil || limitCents != 30000000 {
+		t.Fatal("limit not stored", limitCents, err)
+	}
+
+	w := httptest.NewRecorder()
+	a.suggestRequestCards(w, httptest.NewRequest(http.MethodGet, "/api/payment-request/suggest-cards?count=50", nil), chief)
+	var out M
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	ids := []string{}
+	byID := map[string]M{}
+	for _, raw := range out["items"].([]interface{}) {
+		item := M(raw.(map[string]interface{}))
+		ids = append(ids, item["id"].(string))
+		byID[item["id"].(string)] = item
+	}
+	for _, skipped := range []string{staleNew, staleUsed, liveUsed, liveRequested, tight} {
+		if _, ok := byID[skipped]; ok {
+			t.Fatal("card should be skipped", skipped, ids)
+		}
+	}
+	for _, kept := range []string{fresh, older, recentUse, liveNew, roomy} {
+		if _, ok := byID[kept]; !ok {
+			t.Fatal("card should be suggested", kept, ids)
+		}
+	}
+	if out["skipped_stale"].(float64) != 2 || out["skipped_live"].(float64) != 2 || out["skipped_limit"].(float64) != 1 {
+		t.Fatal("skip counters", out)
+	}
+	position := map[string]int{}
+	for i, v := range ids {
+		position[v] = i
+	}
+	if position[fresh] > position[older] {
+		t.Fatal("fresher card ranked after older one", ids)
+	}
+	markers := byID[liveNew]["markers"].(map[string]interface{})
+	if markers["live"] != true || markers["live_used"] != false {
+		t.Fatal("live marker", markers)
+	}
+	roomyMarkers := byID[roomy]["markers"].(map[string]interface{})
+	if roomyMarkers["limit_headroom"] != "300000.00" || roomyMarkers["limit_blocked"] != false {
+		t.Fatal("roomy limit marker", roomyMarkers)
+	}
+
+	// Manual selection shows the same markers for every active card.
+	w = httptest.NewRecorder()
+	a.requestCardStats(w, httptest.NewRequest(http.MethodGet, "/api/payment-request/card-stats", nil), User{ID: chief.ID, Role: "operator"})
+	var stats M
+	_ = json.Unmarshal(w.Body.Bytes(), &stats)
+	all := stats["markers"].(map[string]interface{})
+	tm := all[tight].(map[string]interface{})
+	if tm["limit_headroom"] != "200000.00" || tm["limit_blocked"] != true {
+		t.Fatal("tight limit marker", tm)
+	}
+	if all[staleNew].(map[string]interface{})["stale"] != true || all[liveUsed].(map[string]interface{})["live_used"] != true {
+		t.Fatal("stale/live markers", all[staleNew], all[liveUsed])
+	}
+
+	// Clearing the limit returns the card to the pool; every change is audited.
+	if limitCall(chief, M{"bank_id": limited, "limit": ""}) != 200 {
+		t.Fatal("limit not cleared")
+	}
+	var audits int
+	if err := a.db.QueryRow("SELECT count(*) FROM audit_events WHERE action='bank_withdrawal_limit_change' AND object_id=$1", limited).Scan(&audits); err != nil || audits != 2 {
+		t.Fatal("limit audit", audits, err)
+	}
+
+	// «Живая» is edited in the card form and audited once per real change.
+	for i := 0; i < 2; i++ {
+		if code, out := req(t, a.catalogUpdate, User{ID: chief.ID, Role: "operator"}, M{"kind": "card", "id": fresh, "owner_label": "Синтетика", "live": "true"}); code != 200 {
+			t.Fatal(code, out)
+		}
+	}
+	if code, _ := req(t, a.catalogUpdate, chief, M{"kind": "card", "id": fresh, "owner_label": "Синтетика", "live": "maybe"}); code != 400 {
+		t.Fatal("invalid live accepted", code)
+	}
+	var live bool
+	if err := a.db.QueryRow("SELECT live FROM cards WHERE id=$1", fresh).Scan(&live); err != nil || !live {
+		t.Fatal("live not saved", err)
+	}
+	if err := a.db.QueryRow("SELECT count(*) FROM audit_events WHERE action='card_live_change' AND object_id=$1", fresh).Scan(&audits); err != nil || audits != 1 {
+		t.Fatal("live audit", audits, err)
+	}
 }

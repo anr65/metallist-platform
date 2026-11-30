@@ -12,28 +12,69 @@ import (
 	"time"
 )
 
-// Pilot values from the 24.11.2026 block analysis. They only rank and skip
-// cards in a recommendation; they are not approved hard limits
-// (docs/to-be/cards-and-limits.md, docs/open-questions.md).
+// Pilot values from the 24.11.2026 block analysis and the owner's 30.11.2026
+// rules. They only rank and skip cards in a recommendation; they are not
+// approved hard limits (docs/to-be/cards-and-limits.md, docs/open-questions.md).
 const (
-	suggestWeeklyCap      = 2       // payments (posted + open requests) per balance group in 7 days
-	suggestBankPrior      = 10.0    // pseudo-cards pulling a bank's block rate to the global rate
-	suggestRecentWeight   = 0.693   // ln 2: each recent payment roughly doubles the risk
-	suggestTurnoverWeight = 0.693   // ln 2 per 1 000 000 ₽ of lifetime turnover
-	suggestSameBankWeight = 0.405   // ln 1.5: spread one request across banks
-	suggestHighBankRatio  = 1.5     // smoothed bank block rate at least 1.5x the global rate
-	suggestHighTurnover   = 2000000 // ₽, the range with the highest observed block rate
+	suggestWeeklyCap       = 2         // payments (posted + open requests) per balance group in 7 days
+	suggestStaleDays       = 10        // without use for longer the card is considered withdrawn
+	suggestExpectedPayment = 250000_00 // cents; a typical single merchant payment
+	suggestBankPrior       = 10.0      // pseudo-cards pulling a bank's block rate to the global rate
+	suggestRecentWeight    = 0.693     // ln 2: each recent payment roughly doubles the risk
+	suggestTurnoverWeight  = 0.693     // ln 2 per 1 000 000 ₽ of lifetime turnover
+	suggestAgeWeight       = 0.405     // ln 1.5 per week since the card was added: prefer fresh cards
+	suggestSameBankWeight  = 0.405     // ln 1.5: spread one request across banks
+	suggestHighBankRatio   = 1.5       // smoothed bank block rate at least 1.5x the global rate
+	suggestHighTurnover    = 2000000   // ₽, the range with the highest observed block rate
 )
 
-type suggestCandidate struct {
+type cardFacts struct {
 	ID, Mask, Bank, BankID, Group, FullName, Phone string
-	Recent                                         int
-	TurnoverCents                                  int64
-	LastPayment                                    sql.NullTime
+	Live, PanSaved                                 bool
+	Recent, GroupUses                              int
+	TurnoverCents, WithdrawnMonthCents, Balance    int64
+	LimitCents                                     sql.NullInt64
+	AddedAt, LastActivity                          sql.NullTime
+	bankN, bankBlocked                             float64
 	bankRatio, base                                float64
 }
 
-func cardRiskLevel(c suggestCandidate) (string, []string) {
+// Headroom is how much more can still be withdrawn from the card this month
+// after its current balance; NULL limit means the bank limit is not set.
+func (c cardFacts) limitHeadroom() (int64, bool) {
+	if !c.LimitCents.Valid {
+		return 0, false
+	}
+	balance := c.Balance
+	if balance < 0 {
+		balance = 0
+	}
+	return c.LimitCents.Int64 - c.WithdrawnMonthCents - balance, true
+}
+
+func (c cardFacts) stale(now time.Time) bool {
+	return !c.LastActivity.Valid || c.LastActivity.Time.Before(now.Add(-suggestStaleDays*24*time.Hour))
+}
+
+// blockers lists why a card must not be suggested; manual selection stays possible.
+func (c cardFacts) blockers(now time.Time) []string {
+	out := []string{}
+	if c.stale(now) {
+		out = append(out, "stale")
+	}
+	if c.Live && c.GroupUses > 0 {
+		out = append(out, "live_used")
+	}
+	if headroom, ok := c.limitHeadroom(); ok && headroom < suggestExpectedPayment {
+		out = append(out, "limit")
+	}
+	if c.Recent >= suggestWeeklyCap {
+		out = append(out, "recent")
+	}
+	return out
+}
+
+func cardRiskLevel(c cardFacts) (string, []string) {
 	reasons := []string{}
 	score := 0
 	if c.bankRatio >= suggestHighBankRatio {
@@ -48,6 +89,10 @@ func cardRiskLevel(c suggestCandidate) (string, []string) {
 		reasons = append(reasons, "большой накопленный оборот")
 		score++
 	}
+	if headroom, ok := c.limitHeadroom(); ok && headroom < 2*suggestExpectedPayment {
+		reasons = append(reasons, "лимита снятий хватит на одну оплату")
+		score++
+	}
 	switch {
 	case score >= 2:
 		return "high", reasons
@@ -55,6 +100,110 @@ func cardRiskLevel(c suggestCandidate) (string, []string) {
 		return "medium", reasons
 	}
 	return "low", reasons
+}
+
+func moscowMonthStart(now time.Time) time.Time {
+	loc, _ := time.LoadLocation("Europe/Moscow")
+	local := now.In(loc)
+	return time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, loc)
+}
+
+// Usage is counted per balance group: a virtual card shares its plastic card's
+// bank account, so the bank sees payments and withdrawals together.
+// $1 = start of the 7-day window, $2 = start of the Moscow month.
+const cardFactsQuery = `WITH grp AS (
+	SELECT id, COALESCE(physical_card_id, id) AS g FROM cards
+), posted AS (
+	SELECT grp.g, rr.amount_cents, COALESCE(r.payment_date::timestamptz, r.confirmed_at) AS paid_at
+	FROM registry_rows rr JOIN registries r ON r.id=rr.registry_id JOIN grp ON grp.id=rr.card_id
+	WHERE r.status='posted' AND rr.amount_cents IS NOT NULL
+), pending AS (
+	SELECT grp.g, count(*) FILTER (WHERE p.created_at >= $1) AS recent, count(*) AS n, max(p.created_at) AS last_at
+	FROM payment_request_rows pr JOIN payment_requests p ON p.id=pr.request_id JOIN grp ON grp.id=pr.card_id
+	WHERE p.deleted_at IS NULL
+	  AND NOT EXISTS (SELECT 1 FROM registries x WHERE x.payment_request_id=p.id AND x.status<>'deleted')
+	GROUP BY grp.g
+), usage AS (
+	SELECT g, COALESCE(sum(amount_cents),0)::bigint AS turnover, count(*) AS n,
+		count(*) FILTER (WHERE paid_at >= $1) AS recent, max(paid_at) AS last_paid, min(paid_at) AS first_paid
+	FROM posted GROUP BY g
+), added AS (
+	SELECT grp.g, min(a.at) AS at FROM audit_events a JOIN grp ON grp.id=a.object_id
+	WHERE a.object_type='card' AND a.action='catalog_create' GROUP BY grp.g
+), money AS (
+	SELECT grp.g,
+		COALESCE(sum(CASE WHEN p.side='debit' THEN p.amount_cents ELSE -p.amount_cents END),0)::bigint AS balance,
+		COALESCE(sum(p.amount_cents) FILTER (WHERE p.side='credit' AND j.event_type='withdrawal' AND j.occurred_at >= $2),0)::bigint
+		- COALESCE(sum(p.amount_cents) FILTER (WHERE p.side='debit' AND o.event_type='withdrawal' AND o.occurred_at >= $2),0)::bigint AS withdrawn
+	FROM postings p JOIN journal_entries j ON j.id=p.entry_id JOIN grp ON grp.id=p.card_id
+	LEFT JOIN journal_entries o ON o.id=j.reversal_of
+	WHERE p.account='1100' GROUP BY grp.g
+), bank_stats AS (
+	SELECT c.bank_id, count(*) AS n, count(*) FILTER (WHERE c.status='blocked') AS blocked
+	FROM cards c JOIN grp ON grp.id=c.id WHERE c.status='blocked' OR EXISTS (SELECT 1 FROM usage u WHERE u.g=grp.g)
+	GROUP BY c.bank_id
+)
+SELECT c.id, c.mask, b.name, c.bank_id::text, grp.g::text,
+	COALESCE(prev.contact_name,''), COALESCE(prev.contact_phone,''), c.live, c.pan_ciphertext IS NOT NULL,
+	(COALESCE(u.recent,0) + COALESCE(pd.recent,0))::int, (COALESCE(u.n,0) + COALESCE(pd.n,0))::int,
+	COALESCE(u.turnover,0), COALESCE(mo.withdrawn,0), COALESCE(mo.balance,0), b.withdrawal_limit_cents,
+	COALESCE(ad.at, u.first_paid),
+	GREATEST(COALESCE(ad.at, u.first_paid), u.last_paid, pd.last_at),
+	COALESCE(bs.n,0), COALESCE(bs.blocked,0)
+FROM cards c JOIN banks b ON b.id=c.bank_id JOIN grp ON grp.id=c.id
+LEFT JOIN usage u ON u.g=grp.g LEFT JOIN pending pd ON pd.g=grp.g LEFT JOIN added ad ON ad.g=grp.g
+LEFT JOIN money mo ON mo.g=grp.g LEFT JOIN bank_stats bs ON bs.bank_id=c.bank_id
+LEFT JOIN LATERAL (SELECT r.contact_name,r.contact_phone FROM payment_request_rows r JOIN payment_requests p ON p.id=r.request_id
+	WHERE r.card_id=c.id AND r.contact_id IS NOT NULL AND p.deleted_at IS NULL ORDER BY p.created_at DESC,p.id DESC,r.row_no DESC LIMIT 1) prev ON true
+WHERE c.status='active'
+ORDER BY c.id`
+
+// loadCardFacts returns active cards with a stored PAN and their bank risk.
+func (a *App) loadCardFacts(now time.Time) ([]cardFacts, error) {
+	rows, e := a.db.Query(cardFactsQuery, now.Add(-7*24*time.Hour), moscowMonthStart(now))
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	all := []cardFacts{}
+	for rows.Next() {
+		var c cardFacts
+		if e = rows.Scan(&c.ID, &c.Mask, &c.Bank, &c.BankID, &c.Group, &c.FullName, &c.Phone, &c.Live, &c.PanSaved,
+			&c.Recent, &c.GroupUses, &c.TurnoverCents, &c.WithdrawnMonthCents, &c.Balance, &c.LimitCents,
+			&c.AddedAt, &c.LastActivity, &c.bankN, &c.bankBlocked); e != nil {
+			return nil, e
+		}
+		if !c.PanSaved {
+			path, pathErr := vaultPath(c.ID)
+			if _, statErr := os.Stat(path); pathErr != nil || statErr != nil {
+				continue
+			}
+		}
+		all = append(all, c)
+	}
+	if e = rows.Err(); e != nil {
+		return nil, e
+	}
+	// The global rate needs every bank, including banks without active cards.
+	var totalN, totalBlocked float64
+	if e = a.db.QueryRow(`SELECT count(*), count(*) FILTER (WHERE status='blocked') FROM cards c
+		WHERE status='blocked' OR EXISTS (SELECT 1 FROM registry_rows rr JOIN registries r ON r.id=rr.registry_id
+		JOIN cards x ON x.id=rr.card_id WHERE r.status='posted' AND COALESCE(x.physical_card_id,x.id)=COALESCE(c.physical_card_id,c.id))`).Scan(&totalN, &totalBlocked); e != nil {
+		return nil, e
+	}
+	global := (totalBlocked + 1) / (totalN + 2)
+	for i := range all {
+		c := &all[i]
+		rate := (c.bankBlocked + suggestBankPrior*global) / (c.bankN + suggestBankPrior)
+		c.bankRatio = rate / global
+		ageWeeks := 0.0
+		if c.AddedAt.Valid {
+			ageWeeks = math.Max(now.Sub(c.AddedAt.Time).Hours()/24/7, 0)
+		}
+		c.base = math.Log(c.bankRatio) + suggestRecentWeight*float64(c.Recent) +
+			suggestTurnoverWeight*float64(c.TurnoverCents)/1e8 + suggestAgeWeight*ageWeeks
+	}
+	return all, nil
 }
 
 func (a *App) suggestRequestCards(w http.ResponseWriter, r *http.Request, u User) {
@@ -71,83 +220,36 @@ func (a *App) suggestRequestCards(w http.ResponseWriter, r *http.Request, u User
 		fail(w, 500, e)
 		return
 	}
-	respond(w, 200, M{"items": items, "requested": count, "eligible": stats["eligible"], "skipped_recent": stats["skipped_recent"], "weekly_cap": suggestWeeklyCap})
+	stats["items"], stats["requested"], stats["weekly_cap"], stats["stale_days"] = items, count, suggestWeeklyCap, suggestStaleDays
+	respond(w, 200, stats)
 }
 
-// Usage is counted per balance group: a virtual card shares its plastic card's
-// bank account, so the bank sees their payments together.
-const suggestQuery = `WITH grp AS (
-	SELECT id, COALESCE(physical_card_id, id) AS g FROM cards
-), posted AS (
-	SELECT grp.g, rr.amount_cents, COALESCE(r.payment_date::timestamptz, r.confirmed_at) AS paid_at
-	FROM registry_rows rr JOIN registries r ON r.id=rr.registry_id JOIN grp ON grp.id=rr.card_id
-	WHERE r.status='posted' AND rr.amount_cents IS NOT NULL
-), pending AS (
-	SELECT grp.g, count(*) AS n FROM payment_request_rows pr JOIN payment_requests p ON p.id=pr.request_id JOIN grp ON grp.id=pr.card_id
-	WHERE p.deleted_at IS NULL AND p.created_at >= $1
-	  AND NOT EXISTS (SELECT 1 FROM registries x WHERE x.payment_request_id=p.id AND x.status<>'deleted')
-	GROUP BY grp.g
-), usage AS (
-	SELECT g, COALESCE(sum(amount_cents),0)::bigint AS turnover, count(*) FILTER (WHERE paid_at >= $1) AS recent, max(paid_at) AS last_paid
-	FROM posted GROUP BY g
-), bank_stats AS (
-	SELECT c.bank_id, count(*) AS n, count(*) FILTER (WHERE c.status='blocked') AS blocked
-	FROM cards c WHERE c.status='blocked' OR EXISTS (SELECT 1 FROM grp JOIN usage u ON u.g=grp.g WHERE grp.id=c.id)
-	GROUP BY c.bank_id
-)
-SELECT c.id, c.mask, b.name, c.bank_id::text, grp.g::text,
-	COALESCE(prev.contact_name,''), COALESCE(prev.contact_phone,''),
-	(COALESCE(u.recent,0) + COALESCE(pd.n,0))::int, COALESCE(u.turnover,0), u.last_paid,
-	COALESCE(bs.n,0), COALESCE(bs.blocked,0), c.pan_ciphertext IS NOT NULL
-FROM cards c JOIN banks b ON b.id=c.bank_id JOIN grp ON grp.id=c.id
-LEFT JOIN usage u ON u.g=grp.g LEFT JOIN pending pd ON pd.g=grp.g LEFT JOIN bank_stats bs ON bs.bank_id=c.bank_id
-LEFT JOIN LATERAL (SELECT r.contact_name,r.contact_phone FROM payment_request_rows r JOIN payment_requests p ON p.id=r.request_id
-	WHERE r.card_id=c.id AND r.contact_id IS NOT NULL AND p.deleted_at IS NULL ORDER BY p.created_at DESC,p.id DESC,r.row_no DESC LIMIT 1) prev ON true
-WHERE c.status='active'
-ORDER BY c.id`
+func cardMarkers(c cardFacts, now time.Time) M {
+	out := M{"live": c.Live, "live_used": c.Live && c.GroupUses > 0, "stale": c.stale(now), "limit_headroom": nil, "withdrawal_limit": nil}
+	if headroom, ok := c.limitHeadroom(); ok {
+		if headroom < 0 {
+			headroom = 0
+		}
+		out["limit_headroom"], out["withdrawal_limit"] = rub(headroom), rub(c.LimitCents.Int64)
+		out["limit_blocked"] = headroom < suggestExpectedPayment
+	}
+	if c.AddedAt.Valid {
+		out["age_days"] = int(math.Max(now.Sub(c.AddedAt.Time).Hours()/24, 0))
+	}
+	return out
+}
 
 func (a *App) cardSuggestions(now time.Time, count int) ([]M, M, error) {
-	rows, e := a.db.Query(suggestQuery, now.Add(-7*24*time.Hour))
+	all, e := a.loadCardFacts(now)
 	if e != nil {
 		return nil, nil, e
 	}
-	defer rows.Close()
-	all := []suggestCandidate{}
-	bankN, bankBlocked := map[string]float64{}, map[string]float64{}
-	for rows.Next() {
-		var c suggestCandidate
-		var n, blocked int
-		var panInDB bool
-		if e = rows.Scan(&c.ID, &c.Mask, &c.Bank, &c.BankID, &c.Group, &c.FullName, &c.Phone, &c.Recent, &c.TurnoverCents, &c.LastPayment, &n, &blocked, &panInDB); e != nil {
-			return nil, nil, e
-		}
-		if !panInDB {
-			path, pathErr := vaultPath(c.ID)
-			if _, statErr := os.Stat(path); pathErr != nil || statErr != nil {
-				continue
-			}
-		}
-		bankN[c.BankID], bankBlocked[c.BankID] = float64(n), float64(blocked)
-		all = append(all, c)
-	}
-	if e = rows.Err(); e != nil {
-		return nil, nil, e
-	}
-	// The global rate needs every bank, including banks without active cards.
-	var totalN, totalBlocked float64
-	if e = a.db.QueryRow(`SELECT count(*), count(*) FILTER (WHERE status='blocked') FROM cards c
-		WHERE status='blocked' OR EXISTS (SELECT 1 FROM registry_rows rr JOIN registries r ON r.id=rr.registry_id
-		JOIN cards x ON x.id=rr.card_id WHERE r.status='posted' AND COALESCE(x.physical_card_id,x.id)=COALESCE(c.physical_card_id,c.id))`).Scan(&totalN, &totalBlocked); e != nil {
-		return nil, nil, e
-	}
-	global := (totalBlocked + 1) / (totalN + 2)
-	eligible, skipped := []suggestCandidate{}, 0
+	skipped := map[string]int{"stale": 0, "live_used": 0, "limit": 0, "recent": 0}
+	eligible := []cardFacts{}
 	for _, c := range all {
-		rate := (bankBlocked[c.BankID] + suggestBankPrior*global) / (bankN[c.BankID] + suggestBankPrior)
-		c.bankRatio = rate / global
-		c.base = math.Log(c.bankRatio) + suggestRecentWeight*float64(c.Recent) + suggestTurnoverWeight*float64(c.TurnoverCents)/1e8
-		if c.Recent >= suggestWeeklyCap {
-			skipped++
+		// A card is counted under its first reason only, in the order above.
+		if reasons := c.blockers(now); len(reasons) > 0 {
+			skipped[reasons[0]]++
 			continue
 		}
 		eligible = append(eligible, c)
@@ -158,18 +260,16 @@ func (a *App) cardSuggestions(now time.Time, count int) ([]M, M, error) {
 		}
 		return eligible[i].ID < eligible[j].ID
 	})
-	// Greedy pick: each card already taken from a bank or balance group makes
-	// the next one from it less attractive; one balance group is used once.
-	picked, perBank, usedGroup := []suggestCandidate{}, map[string]int{}, map[string]bool{}
+	// Greedy pick: each card already taken from a bank makes the next one from
+	// it less attractive; one balance group is used once.
+	picked, perBank, usedGroup := []cardFacts{}, map[string]int{}, map[string]bool{}
 	for len(picked) < count {
-		best := -1
-		bestScore := math.Inf(1)
+		best, bestScore := -1, math.Inf(1)
 		for i, c := range eligible {
 			if usedGroup[c.Group] {
 				continue
 			}
-			score := c.base + suggestSameBankWeight*float64(perBank[c.BankID])
-			if score < bestScore {
+			if score := c.base + suggestSameBankWeight*float64(perBank[c.BankID]); score < bestScore {
 				best, bestScore = i, score
 			}
 		}
@@ -184,13 +284,13 @@ func (a *App) cardSuggestions(now time.Time, count int) ([]M, M, error) {
 	out := make([]M, 0, len(picked))
 	for _, c := range picked {
 		level, reasons := cardRiskLevel(c)
-		out = append(out, M{"id": c.ID, "mask": c.Mask, "bank": c.Bank, "full_name": c.FullName, "phone": c.Phone, "risk": level, "reasons": reasons, "recent_payments": c.Recent})
+		out = append(out, M{"id": c.ID, "mask": c.Mask, "bank": c.Bank, "full_name": c.FullName, "phone": c.Phone, "risk": level, "reasons": reasons, "recent_payments": c.Recent, "markers": cardMarkers(c, now)})
 	}
 	groups := map[string]bool{}
 	for _, c := range eligible {
 		groups[c.Group] = true
 	}
-	return out, M{"eligible": len(groups), "skipped_recent": skipped}, nil
+	return out, M{"eligible": len(groups), "skipped_recent": skipped["recent"], "skipped_stale": skipped["stale"], "skipped_live": skipped["live_used"], "skipped_limit": skipped["limit"]}, nil
 }
 
 // Card usage for the request form. Counted per card number (what a merchant
@@ -235,5 +335,14 @@ func (a *App) requestCardStats(w http.ResponseWriter, r *http.Request, u User) {
 		fail(w, 500, e)
 		return
 	}
-	respond(w, 200, M{"cards": out, "turnover_watch": suggestHighTurnover})
+	facts, e := a.loadCardFacts(time.Now())
+	if e != nil {
+		fail(w, 500, e)
+		return
+	}
+	markers := M{}
+	for _, c := range facts {
+		markers[c.ID] = cardMarkers(c, time.Now())
+	}
+	respond(w, 200, M{"cards": out, "markers": markers, "turnover_watch": suggestHighTurnover, "stale_days": suggestStaleDays, "expected_payment": rub(suggestExpectedPayment)})
 }

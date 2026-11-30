@@ -330,3 +330,9 @@ select:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px rgba(49,
   .card-usage > div:nth-child(4) { grid-column: 1 / -1; padding-left: 0; border-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .card-usage__fill { transition: none; } }
+
+/* Selection markers: facts that can stop money, stated in words, outlined not filled. */
+.card-markers { display: grid; gap: 0.375rem; margin: 0; padding: 0; list-style: none; }
+.card-markers li { padding: 0.375rem 0.625rem; border: 1px solid var(--border); border-left-width: 3px; border-radius: 6px; font-size: 0.875rem; line-height: 1.4; color: var(--foreground); }
+.card-markers li[data-tone="warn"] { border-color: var(--destructive); border-left-color: var(--destructive); font-weight: 500; }
+.card-markers li[data-tone="note"] { border-left-color: var(--primary); color: var(--muted-foreground); }
