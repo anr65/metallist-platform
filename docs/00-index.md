@@ -144,3 +144,4 @@
 
 - [Релиз истории операций по карте](operations/card-history-release.md).
 - [Замена BIN-заглушек банков на банки НСПК](operations/bin-placeholder-banks-20261127.md).
+- [Лимит снятий 1 000 000 ₽ всем банкам](operations/bank-withdrawal-limits-1m-20261130.md).
