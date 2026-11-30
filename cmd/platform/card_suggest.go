@@ -29,14 +29,15 @@ const (
 )
 
 type cardFacts struct {
-	ID, Mask, Bank, BankID, Group, FullName, Phone string
-	Live, PanSaved                                 bool
-	Recent, GroupUses                              int
-	TurnoverCents, WithdrawnMonthCents, Balance    int64
-	LimitCents                                     sql.NullInt64
-	AddedAt, LastActivity                          sql.NullTime
-	bankN, bankBlocked                             float64
-	bankRatio, base                                float64
+	ID, Mask, Bank, BankID, Group, Status, FullName, Phone string
+	MonthEnd                                               bool
+	Live, PanSaved                                         bool
+	Recent, GroupUses                                      int
+	TurnoverCents, WithdrawnMonthCents, Balance            int64
+	LimitCents                                             sql.NullInt64
+	AddedAt, LastActivity                                  sql.NullTime
+	bankN, bankBlocked                                     float64
+	bankRatio, base                                        float64
 }
 
 // Headroom is how much more can still be withdrawn from the card this month
@@ -65,7 +66,7 @@ func (c cardFacts) blockers(now time.Time) []string {
 	if c.Live && c.GroupUses > 0 {
 		out = append(out, "live_used")
 	}
-	if headroom, ok := c.limitHeadroom(); ok && headroom < suggestExpectedPayment {
+	if headroom, ok := c.limitHeadroom(); ok && headroom < suggestExpectedPayment && !c.MonthEnd {
 		out = append(out, "limit")
 	}
 	if c.Recent >= suggestWeeklyCap {
@@ -89,7 +90,7 @@ func cardRiskLevel(c cardFacts) (string, []string) {
 		reasons = append(reasons, "большой накопленный оборот")
 		score++
 	}
-	if headroom, ok := c.limitHeadroom(); ok && headroom < 2*suggestExpectedPayment {
+	if headroom, ok := c.limitHeadroom(); ok && headroom < 2*suggestExpectedPayment && !c.MonthEnd {
 		reasons = append(reasons, "лимита снятий хватит на одну оплату")
 		score++
 	}
@@ -100,6 +101,26 @@ func cardRiskLevel(c cardFacts) (string, []string) {
 		return "medium", reasons
 	}
 	return "low", reasons
+}
+
+// lastMonthDay reports whether now is the last calendar day of the Moscow
+// month. Owner rule 30.11.2026: a card given out that day is withdrawn on the
+// 1st, when the bank's monthly withdrawal limit resets, so the limit does not
+// stop it and cards in status «Лимит» can be given out too.
+// appNow is the clock for card selection rules; tests replace it.
+var appNow = time.Now
+
+func lastMonthDay(now time.Time) bool {
+	loc, _ := time.LoadLocation("Europe/Moscow")
+	return now.In(loc).AddDate(0, 0, 1).Day() == 1
+}
+
+// requestableStatusSQL is the card status condition for new payment requests.
+func requestableStatusSQL(alias string, now time.Time) string {
+	if lastMonthDay(now) {
+		return alias + "status IN ('active','limit')"
+	}
+	return alias + "status='active'"
 }
 
 func moscowMonthStart(now time.Time) time.Time {
@@ -143,7 +164,7 @@ const cardFactsQuery = `WITH grp AS (
 	FROM cards c JOIN grp ON grp.id=c.id WHERE c.status='blocked' OR EXISTS (SELECT 1 FROM usage u WHERE u.g=grp.g)
 	GROUP BY c.bank_id
 )
-SELECT c.id, c.mask, b.name, c.bank_id::text, grp.g::text,
+SELECT c.id, c.mask, b.name, c.bank_id::text, grp.g::text, c.status,
 	COALESCE(prev.contact_name,''), COALESCE(prev.contact_phone,''), c.live, c.pan_ciphertext IS NOT NULL,
 	(COALESCE(u.recent,0) + COALESCE(pd.recent,0))::int, (COALESCE(u.n,0) + COALESCE(pd.n,0))::int,
 	COALESCE(u.turnover,0), COALESCE(mo.withdrawn,0), COALESCE(mo.balance,0), b.withdrawal_limit_cents,
@@ -155,12 +176,11 @@ LEFT JOIN usage u ON u.g=grp.g LEFT JOIN pending pd ON pd.g=grp.g LEFT JOIN adde
 LEFT JOIN money mo ON mo.g=grp.g LEFT JOIN bank_stats bs ON bs.bank_id=c.bank_id
 LEFT JOIN LATERAL (SELECT r.contact_name,r.contact_phone FROM payment_request_rows r JOIN payment_requests p ON p.id=r.request_id
 	WHERE r.card_id=c.id AND r.contact_id IS NOT NULL AND p.deleted_at IS NULL ORDER BY p.created_at DESC,p.id DESC,r.row_no DESC LIMIT 1) prev ON true
-WHERE c.status='active'
-ORDER BY c.id`
+WHERE `
 
 // loadCardFacts returns active cards with a stored PAN and their bank risk.
 func (a *App) loadCardFacts(now time.Time) ([]cardFacts, error) {
-	rows, e := a.db.Query(cardFactsQuery, now.Add(-7*24*time.Hour), moscowMonthStart(now))
+	rows, e := a.db.Query(cardFactsQuery+requestableStatusSQL("c.", now)+" ORDER BY c.id", now.Add(-7*24*time.Hour), moscowMonthStart(now))
 	if e != nil {
 		return nil, e
 	}
@@ -168,7 +188,7 @@ func (a *App) loadCardFacts(now time.Time) ([]cardFacts, error) {
 	all := []cardFacts{}
 	for rows.Next() {
 		var c cardFacts
-		if e = rows.Scan(&c.ID, &c.Mask, &c.Bank, &c.BankID, &c.Group, &c.FullName, &c.Phone, &c.Live, &c.PanSaved,
+		if e = rows.Scan(&c.ID, &c.Mask, &c.Bank, &c.BankID, &c.Group, &c.Status, &c.FullName, &c.Phone, &c.Live, &c.PanSaved,
 			&c.Recent, &c.GroupUses, &c.TurnoverCents, &c.WithdrawnMonthCents, &c.Balance, &c.LimitCents,
 			&c.AddedAt, &c.LastActivity, &c.bankN, &c.bankBlocked); e != nil {
 			return nil, e
@@ -192,8 +212,10 @@ func (a *App) loadCardFacts(now time.Time) ([]cardFacts, error) {
 		return nil, e
 	}
 	global := (totalBlocked + 1) / (totalN + 2)
+	monthEnd := lastMonthDay(now)
 	for i := range all {
 		c := &all[i]
+		c.MonthEnd = monthEnd
 		rate := (c.bankBlocked + suggestBankPrior*global) / (c.bankN + suggestBankPrior)
 		c.bankRatio = rate / global
 		ageWeeks := 0.0
@@ -215,7 +237,7 @@ func (a *App) suggestRequestCards(w http.ResponseWriter, r *http.Request, u User
 		fail(w, 400, errors.New("укажите количество карт от 1 до 500"))
 		return
 	}
-	items, stats, e := a.cardSuggestions(time.Now(), count)
+	items, stats, e := a.cardSuggestions(appNow(), count)
 	if e != nil {
 		fail(w, 500, e)
 		return
@@ -231,8 +253,10 @@ func cardMarkers(c cardFacts, now time.Time) M {
 			headroom = 0
 		}
 		out["limit_headroom"], out["withdrawal_limit"] = rub(headroom), rub(c.LimitCents.Int64)
-		out["limit_blocked"] = headroom < suggestExpectedPayment
+		out["limit_blocked"] = headroom < suggestExpectedPayment && !c.MonthEnd
 	}
+	out["month_end"] = c.MonthEnd
+	out["status_limit"] = c.Status == "limit"
 	if c.AddedAt.Valid {
 		out["age_days"] = int(math.Max(now.Sub(c.AddedAt.Time).Hours()/24, 0))
 	}
@@ -301,7 +325,7 @@ const requestCardStatsQuery = `SELECT rr.card_id::text,
 	count(*) FILTER (WHERE r.merchant_id::text=$1)::int,
 	max(COALESCE(r.payment_date, (r.confirmed_at AT TIME ZONE 'Europe/Moscow')::date))::text
 FROM registry_rows rr JOIN registries r ON r.id=rr.registry_id JOIN cards c ON c.id=rr.card_id
-WHERE r.status='posted' AND rr.amount_cents IS NOT NULL AND c.status='active'
+WHERE r.status='posted' AND rr.amount_cents IS NOT NULL AND c.status IN ('active','limit')
 GROUP BY rr.card_id`
 
 func (a *App) requestCardStats(w http.ResponseWriter, r *http.Request, u User) {
@@ -335,14 +359,15 @@ func (a *App) requestCardStats(w http.ResponseWriter, r *http.Request, u User) {
 		fail(w, 500, e)
 		return
 	}
-	facts, e := a.loadCardFacts(time.Now())
+	now := appNow()
+	facts, e := a.loadCardFacts(now)
 	if e != nil {
 		fail(w, 500, e)
 		return
 	}
 	markers := M{}
 	for _, c := range facts {
-		markers[c.ID] = cardMarkers(c, time.Now())
+		markers[c.ID] = cardMarkers(c, now)
 	}
 	respond(w, 200, M{"cards": out, "markers": markers, "turnover_watch": suggestHighTurnover, "stale_days": suggestStaleDays, "expected_payment": rub(suggestExpectedPayment)})
 }

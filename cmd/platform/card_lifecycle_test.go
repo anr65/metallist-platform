@@ -83,6 +83,7 @@ func TestCardDropHandlerLifecycle(t *testing.T) {
 
 func TestCardStatusBotAndMonthlyReset(t *testing.T) {
 	a := testApp(t)
+	avoidMonthEnd(t) // «Лимит» cards are requestable on the last day of a month
 	chief, merchant, bank, card := fixtures(t, a)
 	_, collector, custodian, _ := telegramFixture(t, a, card)
 	actor := telegramActor{User: collector, CustodianID: custodian}

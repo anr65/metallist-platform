@@ -38,7 +38,7 @@ func (a *App) manualRegistryCards(w http.ResponseWriter, r *http.Request, u User
 	if r.Method != http.MethodGet || !a.require(w, u, "chief", "operator") {
 		return
 	}
-	rows, e := a.db.Query("SELECT c.id,c.mask,b.name FROM cards c JOIN banks b ON b.id=c.bank_id WHERE c.status='active' ORDER BY b.name,c.mask,c.id")
+	rows, e := a.db.Query("SELECT c.id,c.mask,b.name FROM cards c JOIN banks b ON b.id=c.bank_id WHERE c.status IN ('active','limit') ORDER BY b.name,c.mask,c.id")
 	if e != nil {
 		fail(w, 500, e)
 		return
@@ -126,9 +126,9 @@ func (a *App) createManualRegistry(w http.ResponseWriter, r *http.Request, u Use
 		var item preparedManualRow
 		item.cardID, item.amount = row.CardID, v
 		if input.PaymentRequestID != "" {
-			err = tx.QueryRow("SELECT c.mask,COALESCE(p.contact_name,p.synthetic_name),COALESCE(p.contact_phone,'') FROM payment_request_rows p JOIN cards c ON c.id=p.card_id WHERE p.request_id=$1 AND p.row_no=$2 AND p.card_id=$3 AND c.status='active' FOR SHARE OF c", input.PaymentRequestID, row.RequestRowNo, row.CardID).Scan(&item.mask, &item.name, &item.phone)
+			err = tx.QueryRow("SELECT c.mask,COALESCE(p.contact_name,p.synthetic_name),COALESCE(p.contact_phone,'') FROM payment_request_rows p JOIN cards c ON c.id=p.card_id WHERE p.request_id=$1 AND p.row_no=$2 AND p.card_id=$3 AND c.status IN ('active','limit') FOR SHARE OF c", input.PaymentRequestID, row.RequestRowNo, row.CardID).Scan(&item.mask, &item.name, &item.phone)
 		} else {
-			err = tx.QueryRow("SELECT c.mask,p.full_name,p.phone FROM cards c CROSS JOIN payment_contacts p WHERE c.id=$1 AND c.status='active' AND p.id=$2 AND p.active FOR SHARE OF c", row.CardID, row.ContactID).Scan(&item.mask, &item.name, &item.phone)
+			err = tx.QueryRow("SELECT c.mask,p.full_name,p.phone FROM cards c CROSS JOIN payment_contacts p WHERE c.id=$1 AND c.status IN ('active','limit') AND p.id=$2 AND p.active FOR SHARE OF c", row.CardID, row.ContactID).Scan(&item.mask, &item.name, &item.phone)
 		}
 		if err != nil {
 			fail(w, 400, fmt.Errorf("строка %d: карта или контакт недоступны", i+1))

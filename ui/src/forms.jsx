@@ -386,7 +386,9 @@ function CardMarkers({ markers, staleDays }) {
   const items = [];
   if (markers.live) items.push(markers.live_used ? ['Живая, уже использована: обычно второй раз не выдаётся', 'warn'] : ['Живая: только для одной оплаты', 'note']);
   if (markers.stale) items.push([`Не использовалась больше ${staleDays} дней: вероятно, изъята`, 'warn']);
-  if (markers.limit_headroom !== null && markers.limit_headroom !== undefined) items.push(markers.limit_blocked
+  const monthEndLimit = markers.month_end && (markers.status_limit || (markers.limit_headroom !== null && markers.limit_headroom !== undefined && Number(markers.limit_headroom) < 250000));
+  if (monthEndLimit) items.push([markers.status_limit ? 'Статус «Лимит»: выдать можно только сегодня, в последний день месяца — снимут 1-го, когда лимит обнулится' : `Последний день месяца: лимит снятий не мешает, снимут 1-го. Сейчас в лимите осталось ${usageMoney.format(Number(markers.limit_headroom))}`, 'note']);
+  else if (markers.limit_headroom !== null && markers.limit_headroom !== undefined) items.push(markers.limit_blocked
     ? [`Лимит снятий банка: в этом месяце можно снять ещё ${usageMoney.format(Number(markers.limit_headroom))} — следующая оплата встанет до 1-го числа`, 'warn']
     : [`Лимит снятий банка: в этом месяце можно снять ещё ${usageMoney.format(Number(markers.limit_headroom))} из ${usageMoney.format(Number(markers.withdrawal_limit))}`, 'note']);
   if (!items.length) return null;

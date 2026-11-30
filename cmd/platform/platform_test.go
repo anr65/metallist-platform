@@ -869,7 +869,7 @@ func TestRequestRowLookupWithProductionStyleContactPermissions(t *testing.T) {
 	}
 	var mask, name, phone string
 	var encrypted []byte
-	if e = tx.QueryRow(editableRowLookupSQL, card, contact["id"]).Scan(&mask, &encrypted, &name, &phone); e != nil {
+	if e = tx.QueryRow(editableRowLookupSQL+requestableStatusSQL("c.", time.Now())+" FOR SHARE OF c", card, contact["id"]).Scan(&mask, &encrypted, &name, &phone); e != nil {
 		t.Fatal("lookup needs excess privileges", e)
 	}
 	if name != "Тестов Алексей Учебович" || phone != "+70000000001" {

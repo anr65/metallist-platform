@@ -285,7 +285,7 @@ func nonnegative(s string) (int64, error) {
 }
 func (a *App) resolveCard(tx *sql.Tx, mask string, allowLastFour bool) (string, error) {
 	value := strings.TrimSpace(mask)
-	rows, e := tx.Query("SELECT id FROM cards WHERE mask=$1 AND status='active'", value)
+	rows, e := tx.Query("SELECT id FROM cards WHERE mask=$1 AND status IN ('active','limit')", value)
 	if e != nil {
 		return "", e
 	}
@@ -313,7 +313,7 @@ func (a *App) resolveCard(tx *sql.Tx, mask string, allowLastFour bool) (string, 
 	if len(match) != 2 {
 		return "", errors.New("card_not_unique_or_unknown")
 	}
-	rows, e = tx.Query("SELECT id FROM cards WHERE last4=$1 AND status='active'", match[1])
+	rows, e = tx.Query("SELECT id FROM cards WHERE last4=$1 AND status IN ('active','limit')", match[1])
 	if e != nil {
 		return "", e
 	}

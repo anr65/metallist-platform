@@ -205,7 +205,7 @@ func (a *App) catalog(w http.ResponseWriter, r *http.Request, u User) {
 		FROM cards c JOIN banks b ON b.id=c.bank_id
 		LEFT JOIN LATERAL (SELECT r.contact_name,r.contact_phone FROM payment_request_rows r JOIN payment_requests p ON p.id=r.request_id
 		WHERE r.card_id=c.id AND r.contact_id IS NOT NULL AND p.deleted_at IS NULL ORDER BY p.created_at DESC,p.id DESC,r.row_no DESC LIMIT 1) previous ON true
-		WHERE c.status='active' ORDER BY b.name,c.mask,c.id`
+		WHERE ` + requestableStatusSQL("c.", appNow()) + ` ORDER BY b.name,c.mask,c.id`
 	// Only the chief can open the merchant directory. Keep debt out of catalogs
 	// used by operators and other roles; derive it from the same ledger as reports.
 	if u.Role == "chief" || u.Role == "sysadmin" {

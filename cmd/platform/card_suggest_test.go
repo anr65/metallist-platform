@@ -11,6 +11,7 @@ import (
 
 func TestSuggestRequestCardsRanksByBlockRisk(t *testing.T) {
 	a := testApp(t)
+	avoidMonthEnd(t)
 	chief, merchant, _, fixtureCard := fixtures(t, a)
 	exec := func(q string, args ...interface{}) {
 		t.Helper()
@@ -212,6 +213,7 @@ func itoa(n int) string {
 
 func TestSuggestSkipsStaleUsedLiveAndBankLimitedCards(t *testing.T) {
 	a := testApp(t)
+	avoidMonthEnd(t)
 	chief, merchant, _, _ := fixtures(t, a)
 	exec := func(q string, args ...interface{}) {
 		t.Helper()
@@ -370,5 +372,107 @@ func TestSuggestSkipsStaleUsedLiveAndBankLimitedCards(t *testing.T) {
 	}
 	if err := a.db.QueryRow("SELECT count(*) FROM audit_events WHERE action='card_live_change' AND object_id=$1", fresh).Scan(&audits); err != nil || audits != 1 {
 		t.Fatal("live audit", audits, err)
+	}
+}
+
+// These scenarios use the database clock for their data; on the last day of a
+// month the limit exception would change them, so they run as of yesterday.
+func avoidMonthEnd(t *testing.T) {
+	t.Helper()
+	if lastMonthDay(time.Now()) {
+		appNow = func() time.Time { return time.Now().Add(-24 * time.Hour) }
+		t.Cleanup(func() { appNow = time.Now })
+	}
+}
+
+func TestMonthEndIgnoresWithdrawalLimit(t *testing.T) {
+	a := testApp(t)
+	chief, merchant, _, _ := fixtures(t, a)
+	t.Cleanup(func() { appNow = time.Now })
+	exec := func(q string, args ...interface{}) {
+		t.Helper()
+		if _, err := a.db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	loc, _ := time.LoadLocation("Europe/Moscow")
+	local := time.Now().In(loc)
+	lastDay := time.Date(local.Year(), local.Month()+1, 0, 12, 0, 0, 0, loc)
+	dayBefore := lastDay.Add(-24 * time.Hour)
+	exec("UPDATE cards SET status='retired'")
+	bank := id()
+	exec("INSERT INTO banks(id,code,name,withdrawal_limit_cents) VALUES($1,'ME','Банк конца месяца',30000000)", bank)
+	card := func(last4, status string) string {
+		t.Helper()
+		cardID := id()
+		var until interface{}
+		if status == "limit" {
+			until = lastDay.AddDate(0, 0, 1)
+		}
+		exec("INSERT INTO cards(id,bank_id,owner_label,mask,last4,status,limit_until) VALUES($1,$2,'Синтетика',$3,$4,$5,$6)", cardID, bank, "333333******"+last4, last4, status, until)
+		if err := savePAN(cardID, "333333000000"+last4); err != nil {
+			t.Fatal(err)
+		}
+		exec("INSERT INTO audit_events(id,at,channel,action,object_type,object_id,outcome) VALUES($1,$3,'web','catalog_create','card',$2,'success')", id(), cardID, dayBefore.Add(-24*time.Hour))
+		return cardID
+	}
+	nearLimit := card("0001", "active")
+	inLimit := card("0002", "limit")
+	// 150 000 ₽ withdrawn this month: 150 000 left, less than one typical payment.
+	entry := id()
+	exec("INSERT INTO journal_entries(id,event_type,event_id,occurred_at,recognition_at,actor_id,idempotency_key) VALUES($1::uuid,'withdrawal',$1::uuid,$2,$2,$3,$4)", entry, dayBefore, chief.ID, "me-"+entry)
+	exec("INSERT INTO postings(id,entry_id,account,side,amount_cents,card_id) VALUES($1,$3,'1100','credit',15000000,$4),($2,$3,'3100','debit',15000000,NULL)", id(), id(), entry, nearLimit)
+	contact := id()
+	exec("INSERT INTO payment_contacts(id,full_name,phone,created_by) VALUES($1,'Синтетический Контакт','+79990000003',$2)", contact, chief.ID)
+
+	suggest := func() map[string]M {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.suggestRequestCards(w, httptest.NewRequest(http.MethodGet, "/api/payment-request/suggest-cards?count=10", nil), chief)
+		var out M
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		byID := map[string]M{}
+		for _, raw := range out["items"].([]interface{}) {
+			item := M(raw.(map[string]interface{}))
+			byID[item["id"].(string)] = item
+		}
+		return byID
+	}
+	request := func(ref string) int {
+		code, _ := req(t, a.createPaymentRequest, chief, M{"external_ref": ref, "mode": "cards", "merchant_id": merchant, "rows": []M{{"card_id": inLimit, "contact_id": contact}}})
+		return code
+	}
+
+	appNow = func() time.Time { return dayBefore }
+	if got := suggest(); len(got) != 0 {
+		t.Fatal("limited cards suggested before the last day", got)
+	}
+	if code := request("ME-BEFORE"); code != 400 {
+		t.Fatal("card in «Лимит» accepted before the last day", code)
+	}
+
+	appNow = func() time.Time { return lastDay }
+	got := suggest()
+	if len(got) != 2 {
+		t.Fatal("last day should allow both cards", got)
+	}
+	nm := got[nearLimit]["markers"].(map[string]interface{})
+	if nm["month_end"] != true || nm["limit_blocked"] != false || nm["limit_headroom"] != "150000.00" {
+		t.Fatal("near-limit marker", nm)
+	}
+	if got[inLimit]["markers"].(map[string]interface{})["status_limit"] != true {
+		t.Fatal("status limit marker", got[inLimit])
+	}
+	if code := request("ME-LAST"); code != 201 {
+		t.Fatal("card in «Лимит» rejected on the last day", code)
+	}
+	// A response registry for that card still matches after the status stays «Лимит».
+	tx, err := a.tx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if resolved, err := a.resolveCard(tx, "333333******0002", false); err != nil || resolved != inLimit {
+		t.Fatal("registry did not match card in «Лимит»", resolved, err)
 	}
 }

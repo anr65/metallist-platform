@@ -22,7 +22,7 @@ var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-
 
 const editableRowLookupSQL = `SELECT c.mask,c.pan_ciphertext,p.full_name,p.phone FROM cards c
 	JOIN payment_contacts p ON p.id=$2 AND p.active
-	WHERE c.id=$1 AND c.status='active' FOR SHARE OF c`
+	WHERE c.id=$1 AND `
 
 func validID(value string) bool { return requestIDPattern.MatchString(value) }
 
@@ -262,7 +262,8 @@ func (a *App) createPaymentRequest(w http.ResponseWriter, r *http.Request, u Use
 		fail(w, 400, errors.New("выберите действующего мерчанта"))
 		return
 	}
-	cardRows, e := tx.Query("SELECT c.id,c.mask,b.name FROM cards c JOIN banks b ON b.id=c.bank_id WHERE c.status='active' ORDER BY b.name,c.mask,c.id")
+	now := appNow()
+	cardRows, e := tx.Query("SELECT c.id,c.mask,b.name FROM cards c JOIN banks b ON b.id=c.bank_id WHERE " + requestableStatusSQL("c.", now) + " ORDER BY b.name,c.mask,c.id")
 	if e != nil {
 		fail(w, 500, e)
 		return
@@ -330,7 +331,7 @@ func (a *App) createPaymentRequest(w http.ResponseWriter, r *http.Request, u Use
 		}
 		var currentMask string
 		var ciphertext []byte
-		if e = tx.QueryRow("SELECT mask,pan_ciphertext FROM cards WHERE id=$1 AND status='active' FOR SHARE", card.cardID).Scan(&currentMask, &ciphertext); e != nil {
+		if e = tx.QueryRow("SELECT mask,pan_ciphertext FROM cards WHERE id=$1 AND "+requestableStatusSQL("", now)+" FOR SHARE", card.cardID).Scan(&currentMask, &ciphertext); e != nil {
 			fail(w, 409, fmt.Errorf("строка %d: карта недоступна", i+1))
 			return
 		}
@@ -457,7 +458,7 @@ func (a *App) updatePaymentRequest(w http.ResponseWriter, r *http.Request, u Use
 	for i, row := range manualRows {
 		var mask, name, phone string
 		var ciphertext []byte
-		e = tx.QueryRow(editableRowLookupSQL, row.cardID, row.contactID).Scan(&mask, &ciphertext, &name, &phone)
+		e = tx.QueryRow(editableRowLookupSQL+requestableStatusSQL("c.", appNow())+" FOR SHARE OF c", row.cardID, row.contactID).Scan(&mask, &ciphertext, &name, &phone)
 		if errors.Is(e, sql.ErrNoRows) {
 			fail(w, 400, fmt.Errorf("строка %d: карта или контакт недоступны", i+1))
 			return
