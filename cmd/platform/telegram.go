@@ -288,11 +288,8 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 	}
 	if command == "start" {
 		salaryHelp := "\n\nЗарплаты можно отправить одним сообщением, по одной в строке:\nзп 50000 За октябрь\nзп 25000 За ноябрь"
-		if u.Role == "collector" && u.CustodianID == telegramTonyCustodianID {
-			return a.telegramReply(message.Chat.ID, "Передача главному администратору: /handover 100000. После вашего подтверждения вся сумма сразу поступит главному администратору. Также доступны /cards_balance, /my_balance, /withdraw, /expense, /cashexpense, /transfer, /card_status, /block_card и /cancel."+salaryHelp, nil)
-		}
 		if telegramFieldRole(u.Role) {
-			return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Сборщику также доступен /transfer для перевода наличных другому сборщику. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
+			return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Передача главному администратору: /handover 100000 — после вашего подтверждения вся сумма сразу поступит главному администратору. Сборщику также доступен /transfer для перевода наличных другому сборщику. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
 		}
 		return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Для снятия: 0000 100к/200. Для расходов: по одной строке вида 0000 прогрев 230 или несколько строк сразу. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
 	}

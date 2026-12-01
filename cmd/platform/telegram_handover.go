@@ -12,9 +12,11 @@ import (
 // Display names and Telegram usernames must never grant financial permissions.
 const telegramTonyCustodianID = "dd3c6b6c-2013-4d31-a92b-ab4654d2cb64"
 
+// Every linked field user (collector or operator) may hand over own cash to the chief
+// (owner decision 30.11.2026). Access is checked by role, Telegram ID and own custodian.
 func telegramValidateHandover(tx *sql.Tx, creator string, p M) error {
-	if p["telegram_handover"] != true || str(p, "from_custodian_id") != telegramTonyCustodianID {
-		return errors.New("Передача доступна только Тони Сопрано")
+	if p["telegram_handover"] != true || str(p, "from_custodian_id") == "" {
+		return errors.New("Передача доступна только сборщику или операционисту со своей кассой")
 	}
 	sender, err := telegramInt(p["telegram_sender_id"])
 	if err != nil || sender <= 0 {
@@ -22,10 +24,10 @@ func telegramValidateHandover(tx *sql.Tx, creator string, p M) error {
 	}
 	var userID string
 	err = tx.QueryRow(`SELECT u.id FROM users u JOIN custodians c ON c.id=u.custodian_id
- WHERE u.id=$1 AND u.active AND u.role='collector' AND u.telegram_id=$2
- AND c.id=$3 AND c.active AND c.kind='collector' FOR SHARE OF u`, creator, sender, telegramTonyCustodianID).Scan(&userID)
+ WHERE u.id=$1 AND u.active AND u.role IN ('collector','operator') AND u.telegram_id=$2
+ AND c.id=$3 AND c.active AND c.kind=u.role FOR SHARE OF u`, creator, sender, str(p, "from_custodian_id")).Scan(&userID)
 	if err != nil {
-		return errors.New("Передача доступна только активной учётной записи Тони Сопрано")
+		return errors.New("Передача доступна только активной учётной записи отправителя с его кассой")
 	}
 	var recipient string
 	if err = tx.QueryRow("SELECT id FROM custodians WHERE id=$1 AND active AND kind='chief'", str(p, "to_custodian_id")).Scan(&recipient); err != nil {
@@ -35,8 +37,8 @@ func telegramValidateHandover(tx *sql.Tx, creator string, p M) error {
 }
 
 func (a *App) telegramHandover(u telegramActor, message *telegramMessage, updateID int64, args string) error {
-	if u.Role != "collector" || u.CustodianID != telegramTonyCustodianID {
-		return errors.New("Передача доступна только Тони Сопрано")
+	if !telegramFieldRole(u.Role) || u.CustodianID == "" {
+		return errors.New("Передача доступна только сборщику или операционисту со своей кассой")
 	}
 	if args == "" {
 		if _, err := a.db.Exec("INSERT INTO telegram_dialogs(user_id,command,context,expires_at) VALUES($1,'handover',$2,now()+interval '10 minutes') ON CONFLICT(user_id) DO UPDATE SET command=EXCLUDED.command,context=EXCLUDED.context,expires_at=EXCLUDED.expires_at,updated_at=now()", u.ID, encode(M{"chat_id": message.Chat.ID})); err != nil {

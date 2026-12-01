@@ -47,7 +47,12 @@ func handoverFixture(t *testing.T) (*App, User, telegramActor, telegramActor, st
 
 func newHandover(t *testing.T, a *App, updateID int64, amount string) string {
 	t.Helper()
-	if code := telegramRequest(t, a, telegramMessageUpdate(updateID, 555, "/handover@synthetic_bot "+amount)); code != 200 {
+	return newHandoverFrom(t, a, updateID, 555, amount)
+}
+
+func newHandoverFrom(t *testing.T, a *App, updateID, sender int64, amount string) string {
+	t.Helper()
+	if code := telegramRequest(t, a, telegramMessageUpdate(updateID, sender, "/handover@synthetic_bot "+amount)); code != 200 {
 		t.Fatal(code)
 	}
 	var draftID string
@@ -133,14 +138,14 @@ func TestTelegramHandoverSenderConfirmationAndReversal(t *testing.T) {
 
 func TestTelegramHandoverAccessAndInvalidAmounts(t *testing.T) {
 	a, _, sender, other, _, fake := handoverFixture(t)
-	if _, err := a.db.Exec("UPDATE users SET name='Тони Сопрано' WHERE id=$1", other.ID); err != nil {
-		t.Fatal(err)
+	// Any linked collector may hand over own cash, not only one named holder.
+	otherDraft := newHandoverFrom(t, a, 7200, 556, "1")
+	var from string
+	if err := a.db.QueryRow("SELECT payload->>'from_custodian_id' FROM drafts WHERE id=$1", otherDraft).Scan(&from); err != nil || from != other.CustodianID {
+		t.Fatal("handover not created from own custodian", from, err)
 	}
-	for i, text := range []string{"/handover 50", "/handover"} {
-		telegramRequest(t, a, telegramMessageUpdate(int64(7200+i), 556, text))
-	}
-	if !fake.contains("только Тони Сопрано") {
-		t.Fatal("name impersonation did not fail")
+	if message, remove := a.telegramCallback(other, telegramTestGroup, 500, "reject:"+otherDraft); !remove {
+		t.Fatal("other collector could not reject own handover", message)
 	}
 	for i, amount := range []string{"0", "-1", "abc", "1 2", "9223372036854775808"} {
 		telegramRequest(t, a, telegramMessageUpdate(int64(7210+i), 555, "/handover "+amount))
@@ -150,7 +155,7 @@ func TestTelegramHandoverAccessAndInvalidAmounts(t *testing.T) {
 		t.Fatal("amount hint missing")
 	}
 	var count int
-	if err := a.db.QueryRow("SELECT count(*) FROM drafts WHERE kind='handover'").Scan(&count); err != nil || count != 0 {
+	if err := a.db.QueryRow("SELECT count(*) FROM drafts WHERE kind='handover' AND id<>$1", otherDraft).Scan(&count); err != nil || count != 0 {
 		t.Fatal("invalid or unauthorized command created draft", count, err)
 	}
 	draftID := newHandover(t, a, 7221, "1")
@@ -292,4 +297,31 @@ func TestTelegramHandoverAuditFailureRollsBackImmediatePosting(t *testing.T) {
 		t.Fatal("posted without audit")
 	}
 	assertHandoverState(t, a, draft, "draft", 0, 0)
+}
+
+func TestTelegramHandoverOperatorAllowedChiefDenied(t *testing.T) {
+	a, _, _, _, recipient, fake := handoverFixture(t)
+	operatorCustodian := id()
+	if _, err := a.db.Exec("INSERT INTO custodians(id,name,kind) VALUES($1,'Тестовый операционист','operator')", operatorCustodian); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO users(id,login,name,role,password_hash,telegram_id,custodian_id) VALUES($1,'handover-operator','Операционист','operator','x',558,$2)", id(), operatorCustodian); err != nil {
+		t.Fatal(err)
+	}
+	draftID := newHandoverFrom(t, a, 7601, 558, "1")
+	var from string
+	if err := a.db.QueryRow("SELECT payload->>'from_custodian_id' FROM drafts WHERE id=$1", draftID).Scan(&from); err != nil || from != operatorCustodian {
+		t.Fatal("operator handover not created from own custodian", from, err)
+	}
+	if _, err := a.db.Exec("INSERT INTO users(id,login,name,role,password_hash,telegram_id,custodian_id) VALUES($1,'handover-chief','Главный','chief','x',559,$2)", id(), recipient); err != nil {
+		t.Fatal(err)
+	}
+	telegramRequest(t, a, telegramMessageUpdate(7602, 559, "/handover 1"))
+	if !fake.contains("только сборщику или операционисту") {
+		t.Fatal("chief handover was not rejected")
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT count(*) FROM drafts WHERE idempotency_key='telegram:7602'").Scan(&count); err != nil || count != 0 {
+		t.Fatal("chief created handover to self", count, err)
+	}
 }
