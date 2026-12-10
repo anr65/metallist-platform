@@ -131,3 +131,59 @@ func TestOverviewLedgerReversalsAndRecognition(t *testing.T) {
 		t.Fatal(err, entries)
 	}
 }
+func TestOverviewToday(t *testing.T) {
+	a := testApp(t)
+	chief, merchant, _, card := fixtures(t, a)
+	data := readOverview(t, a, chief)
+	today := data["today"].(map[string]interface{})
+	if today["turnover"] != "0.00" || today["profit"] != "0.00" || today["entries"] != float64(0) || today["day"] != time.Now().In(a.location).Format("2006-01-02") {
+		t.Fatal(today)
+	}
+	tx, err := a.tx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	post := func(kind string, at time.Time, lines []Posting) string {
+		t.Helper()
+		entry, e := put(tx, kind, id(), id(), chief.ID, time.Now(), at, lines, "")
+		if e != nil {
+			t.Fatal(e)
+		}
+		return entry
+	}
+	now := time.Now()
+	earlier := now.AddDate(0, 0, -2)
+	post("registry", now, []Posting{{Account: "1100", Side: "debit", Amount: 20000, Card: card}, {Account: "2100", Side: "credit", Amount: 20000, Merchant: merchant}})
+	post("commission", now, []Posting{{Account: "2100", Side: "debit", Amount: 800, Merchant: merchant}, {Account: "4100", Side: "credit", Amount: 800, Merchant: merchant}})
+	cancelled := post("registry", now, []Posting{{Account: "1100", Side: "debit", Amount: 500, Card: card}, {Account: "2100", Side: "credit", Amount: 500, Merchant: merchant}})
+	if err = reverse(tx, cancelled, chief.ID, id()); err != nil {
+		t.Fatal(err)
+	}
+	post("expense", now, []Posting{{Account: "5100", Side: "debit", Amount: 300}, {Account: "1100", Side: "credit", Amount: 300, Card: card}})
+	post("registry", earlier, []Posting{{Account: "1100", Side: "debit", Amount: 7777, Card: card}, {Account: "2100", Side: "credit", Amount: 7777, Merchant: merchant}})
+	for _, status := range []string{"posted", "preview"} {
+		source, rid := id(), id()
+		if _, err = tx.Exec("INSERT INTO source_documents(id,kind,filename,sha256,media_type,byte_size,storage_path,uploader_id) VALUES($1::uuid,'manual','synthetic', $1::text,'application/json',0,'synthetic',$2)", source, chief.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec("INSERT INTO registries(id,merchant_id,source_id,external_ref,status,total_cents,confirmed_at) VALUES($1::uuid,$2,$3,$1::text,$4,20000,now())", rid, merchant, source, status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = tx.Exec("INSERT INTO drafts(id,kind,payload,created_by,idempotency_key,status,confirmed_at) VALUES($1::uuid,'expense','{}',$2,$1::text,'posted',now())", id(), chief.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec("INSERT INTO drafts(id,kind,payload,created_by,idempotency_key) VALUES($1::uuid,'expense','{}',$2,$1::text)", id(), chief.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	today = readOverview(t, a, chief)["today"].(map[string]interface{})
+	for key, want := range map[string]interface{}{"turnover": "200.00", "commission": "8.00", "expenses": "3.00", "profit": "5.00", "entries": float64(5), "registries": float64(1), "merchants": float64(1), "operations": float64(1)} {
+		if today[key] != want {
+			t.Fatalf("%s: %v, want %v", key, today[key], want)
+		}
+	}
+}

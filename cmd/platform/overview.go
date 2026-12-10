@@ -114,6 +114,11 @@ func (a *App) overviewData(r *http.Request) (M, error) {
 	totals["other_revenue"] = rub(other)
 	totals["expenses"] = rub(expenses)
 	totals["profit"] = rub(commission + other - expenses)
+	today, err := overviewToday(r, tx)
+	if err != nil {
+		return nil, err
+	}
+	result["today"] = today
 	var registries, merchants, cards, waitingRegistries, operations int64
 	err = tx.QueryRowContext(r.Context(), `SELECT count(*),count(distinct merchant_id) FROM registries WHERE status='posted'`).Scan(&registries, &merchants)
 	if err != nil {
@@ -140,4 +145,35 @@ func (a *App) overviewData(r *http.Request) (M, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// overviewToday uses the same recognition-date rules as the monthly table, limited to the current Moscow day.
+func overviewToday(r *http.Request, tx *sql.Tx) (M, error) {
+	var day string
+	var turnover, commission, other, expenses, entries, registries, merchants, operations int64
+	err := tx.QueryRowContext(r.Context(), `WITH bounds AS (
+ SELECT (date_trunc('day',now() AT TIME ZONE 'Europe/Moscow') AT TIME ZONE 'Europe/Moscow') AS start,
+ ((date_trunc('day',now() AT TIME ZONE 'Europe/Moscow')+interval '1 day') AT TIME ZONE 'Europe/Moscow') AS finish
+), sums AS (
+ SELECT sum(CASE WHEN p.account='1100' AND coalesce(original.event_type,j.event_type)='registry' THEN CASE WHEN p.side='debit' THEN p.amount_cents ELSE -p.amount_cents END ELSE 0 END)::bigint AS turnover,
+ sum(CASE WHEN p.account='4100' THEN CASE WHEN p.side='credit' THEN p.amount_cents ELSE -p.amount_cents END ELSE 0 END)::bigint AS commission,
+ sum(CASE WHEN p.account='4200' THEN CASE WHEN p.side='credit' THEN p.amount_cents ELSE -p.amount_cents END ELSE 0 END)::bigint AS other_revenue,
+ sum(CASE WHEN p.account IN ('5100','5200','5300','5400','5900') THEN CASE WHEN p.side='debit' THEN p.amount_cents ELSE -p.amount_cents END ELSE 0 END)::bigint AS expenses,
+ count(distinct j.id) AS entries
+ FROM bounds, journal_entries j JOIN postings p ON p.entry_id=j.id LEFT JOIN journal_entries original ON original.id=j.reversal_of
+ WHERE j.recognition_at>=bounds.start AND j.recognition_at<bounds.finish
+)
+SELECT to_char(now() AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD'),
+ coalesce(sums.turnover,0),coalesce(sums.commission,0),coalesce(sums.other_revenue,0),coalesce(sums.expenses,0),sums.entries,
+ (SELECT count(*) FROM registries, bounds WHERE status='posted' AND confirmed_at>=bounds.start AND confirmed_at<bounds.finish),
+ (SELECT count(distinct merchant_id) FROM registries, bounds WHERE status='posted' AND confirmed_at>=bounds.start AND confirmed_at<bounds.finish),
+ (SELECT count(*) FROM drafts, bounds WHERE status='posted' AND confirmed_at>=bounds.start AND confirmed_at<bounds.finish)
+FROM sums`).Scan(&day, &turnover, &commission, &other, &expenses, &entries, &registries, &merchants, &operations)
+	if err != nil {
+		return nil, err
+	}
+	return M{
+		"day": day, "turnover": rub(turnover), "commission": rub(commission), "other_revenue": rub(other), "expenses": rub(expenses), "profit": rub(commission + other - expenses),
+		"entries": entries, "registries": registries, "merchants": merchants, "operations": operations,
+	}, nil
 }

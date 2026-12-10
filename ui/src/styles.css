@@ -232,6 +232,16 @@ select:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px rgba(49,
 .overview-counts { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; }
 .overview-counts dd { font-family: GeistMono,monospace; font-size: 26px; }
 .overview-counts dt { color: var(--muted-foreground); font-size: 11px; margin-top: 5px; }
+.overview-today { background: white; }
+.overview-today-money { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin-bottom: 16px; }
+.overview-today-money > div { min-width: 0; padding: 12px 14px; border-radius: 12px; background: #f3f5f2; }
+.overview-today-money > div:last-child { background: #315b4f; color: white; }
+.overview-today-money > div:last-child dt { color: #e0ece6; }
+.overview-today-money dt { font-size: 11px; color: var(--muted-foreground); }
+.overview-today-money dd { margin-top: 8px; font-size: clamp(16px,1.4vw,22px); font-weight: 600; letter-spacing: -.04em; }
+.overview-today-counts dd { font-size: 20px; }
+@media (max-width: 1250px) { .overview-today-money { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media (max-width: 767px) { .overview-today-money { gap: 8px; } .overview-today-money > div { padding: 10px; } .overview-today-counts dd { font-size: 18px; } }
 .overview-method { font-size: 12px; color: var(--muted-foreground); line-height: 1.7; }
 .overview-method summary { cursor: pointer; min-height: 44px; display: list-item; padding-block: 10px; }
 .overview-method p { margin-bottom: 10px; max-width: 85ch; }

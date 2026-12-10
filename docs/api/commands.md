@@ -108,6 +108,7 @@ Command handler валидирует права и состояние, сохр�
 - `as_of`: ISO timestamp снимка; `first_day`, `last_day`: московские даты признания первой/последней проводки или `null`.
 - `totals`: денежные decimal strings с двумя знаками: `turnover`, `commission`, `other_revenue`, `expenses`, `profit`, `cards`, `cash`, `chief_cash`, `merchant_payable`, `merchant_receivable`, `other_receivable`. Итоги за всю историю, остатки на момент снимка.
 - `months`: все московские месяцы от первой проводки до текущего (или последнего месяца признания, если он позже), включая нулевые; каждый содержит `month` (`YYYY-MM`), `turnover`, `commission`, `other_revenue`, `expenses`, `profit` (decimal strings).
+- `today`: текущий московский день. `day` (`YYYY-MM-DD`); `turnover`, `commission`, `other_revenue`, `expenses`, `profit` (decimal strings) — по тем же правилам, что `months`, но только для проводок с датой признания сегодня (сторно учитываются по своей дате признания); целые `entries` — число таких проводок, `registries` и `merchants` — реестры, подтверждённые сегодня и не сторнированные, и их уникальные мерчанты; `operations` — денежные операции, подтверждённые сегодня. Добавлено 09.12.2026.
 - `activity`: целые `registries`, `merchants`, `cards` — количество действующих проведённых реестров и уникальных мерчантов/карт в них за всю историю. Не метрики посещений или удержания.
 - `pending`: целые `registries` (preview) и `operations` (draft), не проведённые в учёте.
 

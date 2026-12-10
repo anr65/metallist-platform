@@ -13,6 +13,19 @@ const monthLabel = value => new Intl.DateTimeFormat('ru-RU', { month: 'long', ye
 function Lines({ items }) {
   return <dl className="overview-lines">{items.map(([label, value, hint]) => <div key={label}><dt>{label}{hint && <small>{hint}</small>}</dt><dd><Amount value={value} /></dd></div>)}</dl>;
 }
+function Today({ today }) {
+  const label = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', timeZone: 'UTC' }).format(new Date(`${today.day}T00:00:00Z`));
+  return <section className="overview-panel overview-today" aria-labelledby="today-title">
+    <div className="overview-section-heading"><div><h2 id="today-title">Сегодня, {label}</h2><p>По дате признания, МСК · сторно учтены</p></div><span>{today.entries ? `Проводок: ${today.entries}` : 'Проводок пока нет'}</span></div>
+    <dl className="overview-today-money">{[
+      ['Оборот по реестрам', today.turnover],
+      ['Комиссия', today.commission],
+      ['Расходы', today.expenses],
+      ['Прибыль', today.profit],
+    ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd><Amount value={value} /></dd></div>)}</dl>
+    <dl className="overview-counts overview-today-counts">{[['Реестров проведено', today.registries], ['Мерчантов в реестрах', today.merchants], ['Операций подтверждено', today.operations]].map(([label, value]) => <div key={label}><dd>{value}</dd><dt>{label}</dt></div>)}</dl>
+  </section>;
+}
 export function Overview({ report }) {
   const [exact, setExact] = useState(false);
   const t = report.totals, a = report.activity, p = report.pending;
@@ -22,6 +35,7 @@ export function Overview({ report }) {
   const currentMonth = report.as_of.slice(0, 7);
   return <div className={`overview ${exact ? 'overview-show-exact' : ''}`}>
     <div className="overview-heading"><div><p className="overview-eyebrow">Управленческая аналитика</p><h1>Бизнес в цифрах</h1><p>{report.first_day ? `Вся история с ${day(report.first_day)}` : 'История появится после первой проводки'}</p></div><div className="overview-snapshot">Снимок на {new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Moscow' }).format(new Date(report.as_of))} МСК<small>Только опубликованные проводки</small><Button variant="ghost" className="overview-precision" aria-pressed={exact} onClick={() => setExact(!exact)}>{exact ? 'Компактные суммы' : 'Точные суммы'}</Button></div></div>
+    {report.today && <Today today={report.today} />}
     <section aria-label="Финансовый результат за всё время" className="overview-kpis">
       {[
         ['Оборот по реестрам', t.turnover, 'Транзит мерчантов, с учётом сторно'],
