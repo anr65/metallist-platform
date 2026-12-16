@@ -322,8 +322,12 @@ func (a *App) telegramAccountingPrivate(w http.ResponseWriter, x telegramUpdate,
 			http.Error(w, "database unavailable", 500)
 			return true
 		}
-		_ = a.telegramCall("setMyCommands", M{"scope": M{"type": "chat", "chat_id": chat}, "commands": []M{{"command": "start", "description": "Подключить уведомления"}, {"command": "balances", "description": "Все балансы"}, {"command": "pending", "description": "Неподтвержденные реестры"}}})
-		err = a.telegramReply(chat, "Личный чат подключен. Уведомления о возвратах, передачах и новых реестрах включены.\n/balances — балансы\n/pending — неподтвержденные реестры", accountingMenu())
+		_ = a.telegramCall("setMyCommands", M{"scope": M{"type": "chat", "chat_id": chat}, "commands": telegramAccountingCommands(sender)})
+		text := "Личный чат подключен. Уведомления о возвратах, передачах и новых реестрах включены.\n/balances — балансы\n/pending — неподтвержденные реестры"
+		if telegramTopupsPrivateViewer(sender) {
+			text += "\n/topups — пополнения за день"
+		}
+		err = a.telegramReply(chat, text, accountingMenu())
 	} else if command == "pending" {
 		err = a.accountingPending(u, sender, chat)
 	} else if command == "balances" || command == "cards_balance" {
@@ -341,6 +345,13 @@ func (a *App) telegramAccountingPrivate(w http.ResponseWriter, x telegramUpdate,
 		w.WriteHeader(200)
 	}
 	return true
+}
+func telegramAccountingCommands(telegramID int64) []M {
+	commands := []M{{"command": "start", "description": "Подключить уведомления"}, {"command": "balances", "description": "Все балансы"}, {"command": "pending", "description": "Неподтвержденные реестры"}}
+	if telegramTopupsPrivateViewer(telegramID) {
+		commands = append(commands, M{"command": "topups", "description": "Пополнения за день"})
+	}
+	return commands
 }
 func accountingMenu() M {
 	row := []interface{}{}

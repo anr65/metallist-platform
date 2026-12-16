@@ -211,6 +211,16 @@ func releaseTransfer(tx *sql.Tx, draftID, actor, channel, rejectedBy, reason str
 }
 
 func (a *App) telegramPrivateUpdate(w http.ResponseWriter, x telegramUpdate, sender, chat int64) {
+	if telegramTopupsPrivateViewer(sender) {
+		if handled, err := a.telegramTopupsUpdate(x, sender, chat); handled {
+			if err != nil {
+				http.Error(w, "telegram delivery failed", 500)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
 	if a.telegramAccountingPrivate(w, x, sender, chat) {
 		return
 	}
@@ -220,7 +230,11 @@ func (a *App) telegramPrivateUpdate(w http.ResponseWriter, x telegramUpdate, sen
 		if x.CallbackQuery != nil {
 			_ = a.telegramAnswer(x.CallbackQuery.ID, "Нет доступа к переводу")
 		} else if x.Message != nil && (telegramMessageCommand(x.Message.Text) == "start" || telegramMessageCommand(x.Message.Text) == "repay") {
-			_ = a.telegramReply(chat, "Ваш Telegram ID не связан с активным сборщиком. Обратитесь к системному администратору.", nil)
+			text := "Ваш Telegram ID не связан с активным сборщиком. Обратитесь к системному администратору."
+			if telegramTopupsPrivateViewer(sender) {
+				text = "Вам доступна команда /topups — пополнения за день."
+			}
+			_ = a.telegramReply(chat, text, nil)
 		}
 		w.WriteHeader(http.StatusOK)
 		return

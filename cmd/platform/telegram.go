@@ -167,6 +167,15 @@ func (a *App) telegram(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	// Any member of the working group may read daily top-ups, even without a linked user.
+	if handled, err := a.telegramTopupsUpdate(x, sender, chat); handled {
+		if err != nil {
+			http.Error(w, "telegram delivery failed", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	var u telegramActor
 	e = a.db.QueryRow("SELECT id,login,name,role,COALESCE(custodian_id::text,'') FROM users WHERE telegram_id=$1 AND active", sender).Scan(&u.ID, &u.Login, &u.Name, &u.Role, &u.CustodianID)
 	if e != nil || (!telegramFieldRole(u.Role) && u.Role != "chief") || u.CustodianID == "" {
@@ -289,9 +298,9 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 	if command == "start" {
 		salaryHelp := "\n\nЗарплаты можно отправить одним сообщением, по одной в строке:\nзп 50000 За октябрь\nзп 25000 За ноябрь"
 		if telegramFieldRole(u.Role) {
-			return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Передача главному администратору: /handover 100000 — после вашего подтверждения вся сумма сразу поступит главному администратору. Сборщику также доступен /transfer для перевода наличных другому сборщику. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
+			return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /topups, /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Передача главному администратору: /handover 100000 — после вашего подтверждения вся сумма сразу поступит главному администратору. Сборщику также доступен /transfer для перевода наличных другому сборщику. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
 		}
-		return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Для снятия: 0000 100к/200. Для расходов: по одной строке вида 0000 прогрев 230 или несколько строк сразу. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
+		return a.telegramReply(message.Chat.ID, "Статусы: /card_status последние4 Активна|Лимит|Блок|Архив, /block_card последние4. Доступны /topups, /cards_balance, /my_balance, /withdraw, /expense и /cashexpense. Для снятия: 0000 100к/200. Для расходов: по одной строке вида 0000 прогрев 230 или несколько строк сразу. Чтобы выйти из ввода, отправьте /cancel."+salaryHelp, nil)
 	}
 	if strings.HasPrefix(words[0], "/") && (command == "card_status" || command == "block_card") {
 		return a.telegramCardStatusInput(u, message, updateID, command)
@@ -308,7 +317,7 @@ func (a *App) telegramHandleMessage(u telegramActor, message *telegramMessage, u
 		args = message.Text
 	} else if strings.HasPrefix(words[0], "/") {
 		if command != "withdraw" && command != "expense" && command != "transfer" {
-			return errors.New("Доступны команды /start, /cards_balance, /my_balance, /expense, /cashexpense, /withdraw, /transfer, /handover и /cancel")
+			return errors.New("Доступны команды /start, /topups, /cards_balance, /my_balance, /expense, /cashexpense, /withdraw, /transfer, /handover и /cancel")
 		}
 		if len(words) > 1 {
 			args = strings.TrimSpace(text[len(words[0]):])
