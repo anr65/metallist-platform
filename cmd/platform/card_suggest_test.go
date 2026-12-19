@@ -476,3 +476,137 @@ func TestMonthEndIgnoresWithdrawalLimit(t *testing.T) {
 		t.Fatal("registry did not match card in «Лимит»", resolved, err)
 	}
 }
+
+// Regression 19.12.2026: withdrawals missing from the ledger left a phantom
+// balance, so the form understated the headroom of cards 6817 and 5064.
+func TestHeadroomUsesReportedBalanceAndOpenRequests(t *testing.T) {
+	a := testApp(t)
+	chief, merchant, _, _ := fixtures(t, a)
+	loc, _ := time.LoadLocation("Europe/Moscow")
+	local := time.Now().In(loc)
+	// A fixed mid-month clock keeps every event inside one month and one week.
+	now := time.Date(local.Year(), local.Month(), 15, 12, 0, 0, 0, loc)
+	appNow = func() time.Time { return now }
+	t.Cleanup(func() { appNow = time.Now })
+	exec := func(q string, args ...interface{}) {
+		t.Helper()
+		if _, err := a.db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	bank := id()
+	exec("INSERT INTO banks(id,code,name,withdrawal_limit_cents) VALUES($1,'FACT','Банк факта',100000000)", bank)
+	n := 0
+	card := func(physical interface{}) string {
+		t.Helper()
+		n++
+		cardID, last4 := id(), strings.Repeat("0", 4-len(itoa(n)))+itoa(n)
+		exec("INSERT INTO cards(id,bank_id,owner_label,mask,last4,physical_card_id) VALUES($1,$2,'Синтетика',$3,$4,$5)", cardID, bank, "444444******"+last4, last4, physical)
+		if err := savePAN(cardID, "444444000000"+last4); err != nil {
+			t.Fatal(err)
+		}
+		return cardID
+	}
+	post := func(cardID, event, side string, rubles int64, occurred, posted time.Time, reversalOf interface{}) string {
+		t.Helper()
+		entry := id()
+		exec("INSERT INTO journal_entries(id,event_type,event_id,occurred_at,recognition_at,posted_at,actor_id,idempotency_key,reversal_of) VALUES($1::uuid,$2,$1::uuid,$3,$3,$4,$5,$6,$7)", entry, event, occurred, posted, chief.ID, "fact-"+entry, reversalOf)
+		other := map[string]string{"debit": "credit", "credit": "debit"}[side]
+		exec("INSERT INTO postings(id,entry_id,account,side,amount_cents,card_id) VALUES($1,$3,'1100',$4,$5,$6),($2,$3,'3100',$7,$5,NULL)", id(), id(), entry, side, rubles*100, cardID, other)
+		return entry
+	}
+	observe := func(cardID string, rubles int64, at time.Time) {
+		t.Helper()
+		exec("INSERT INTO observations(id,card_id,observed_cents,observed_at,reporter_id,source) VALUES($1,$2,$3,$4,$5,'test')", id(), cardID, rubles*100, at, chief.ID)
+	}
+	day := func(d, hour int) time.Time { return time.Date(now.Year(), now.Month(), d, hour, 0, 0, 0, loc) }
+	lastMonth := now.AddDate(0, -1, 0)
+	// Every card gets 145 000 of unrecorded past withdrawals and 600 000 withdrawn this month.
+	base := func(cardID string) {
+		t.Helper()
+		post(cardID, "registry", "debit", 745000, lastMonth, lastMonth, nil)
+		post(cardID, "withdrawal", "credit", 600000, day(10, 12), day(10, 12), nil)
+	}
+
+	ledgerOnly := card(nil)
+	base(ledgerOnly)
+	reported := card(nil)
+	base(reported)
+	observe(reported, 90000, day(9, 12)) // an older report must not win
+	observe(reported, 1000, day(10, 12))
+	// A correction of an entry older than the report changes the ledger, not the card.
+	corrected := card(nil)
+	base(corrected)
+	wrong := post(corrected, "expense", "credit", 5000, lastMonth, lastMonth, nil)
+	observe(corrected, 1000, day(10, 12))
+	post(corrected, "reversal", "debit", 5000, day(12, 12), day(12, 12), wrong)
+	// Money received and partly spent after the report is added to it.
+	moved := card(nil)
+	base(moved)
+	observe(moved, 1000, day(10, 12))
+	post(moved, "registry", "debit", 240000, day(12, 0), day(12, 18), nil)
+	post(moved, "expense", "credit", 500, day(12, 19), day(12, 19), nil)
+	// Registries are dated by midnight: same day, posted before the report means
+	// it is already included; posted after the report means it is not.
+	sameDayBefore := card(nil)
+	base(sameDayBefore)
+	post(sameDayBefore, "registry", "debit", 240000, day(12, 0), day(12, 10), nil)
+	observe(sameDayBefore, 241000, day(12, 19))
+	sameDayAfter := card(nil)
+	base(sameDayAfter)
+	observe(sameDayAfter, 1000, day(12, 3))
+	post(sameDayAfter, "registry", "debit", 240000, day(12, 0), day(12, 18), nil)
+	// A late registry for an earlier day is already inside the report.
+	lateRegistry := card(nil)
+	base(lateRegistry)
+	observe(lateRegistry, 1000, day(12, 3))
+	post(lateRegistry, "registry", "debit", 240000, day(11, 0), day(12, 18), nil)
+	// A virtual card shares the plastic card's bank account and its report.
+	plastic := card(nil)
+	base(plastic)
+	virtual := card(plastic)
+	observe(virtual, 1000, day(10, 12))
+	requested, oldRequest := card(nil), card(nil)
+	contact := id()
+	exec("INSERT INTO payment_contacts(id,full_name,phone,created_by) VALUES($1,'Синтетический Контакт','+79990000003',$2)", contact, chief.ID)
+	for _, r := range []struct {
+		card string
+		at   time.Time
+	}{{requested, day(14, 12)}, {oldRequest, day(3, 12)}} {
+		base(r.card)
+		observe(r.card, 1000, day(10, 12))
+		ref := "FACT-" + r.card
+		if code, out := req(t, a.createPaymentRequest, chief, M{"external_ref": ref, "mode": "cards", "merchant_id": merchant, "rows": []M{{"card_id": r.card, "contact_id": contact}}}); code != 201 {
+			t.Fatal(code, out)
+		}
+		exec("UPDATE payment_requests SET created_at=$1 WHERE external_ref=$2", r.at, ref)
+	}
+
+	w := httptest.NewRecorder()
+	a.requestCardStats(w, httptest.NewRequest(http.MethodGet, "/api/payment-request/card-stats", nil), chief)
+	var stats struct{ Markers map[string]M }
+	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil || w.Code != 200 {
+		t.Fatal(w.Code, err, w.Body.String())
+	}
+	for _, c := range []struct {
+		name, card, headroom, reserved string
+		blocked                        bool
+	}{
+		{"no report: ledger balance", ledgerOnly, "255000.00", "0.00", false},
+		{"report replaces ledger balance", reported, "399000.00", "0.00", false},
+		{"old entry reversed after report", corrected, "399000.00", "0.00", false},
+		{"movements after report", moved, "159500.00", "0.00", true},
+		{"same-day registry already reported", sameDayBefore, "159000.00", "0.00", true},
+		{"same-day registry after report", sameDayAfter, "159000.00", "0.00", true},
+		{"late registry already reported", lateRegistry, "399000.00", "0.00", false},
+		{"plastic uses group report", plastic, "399000.00", "0.00", false},
+		{"virtual uses group report", virtual, "399000.00", "0.00", false},
+		{"open request reserves a payment", requested, "399000.00", "250000.00", true},
+		{"abandoned request reserves nothing", oldRequest, "399000.00", "0.00", false},
+	} {
+		m := stats.Markers[c.card]
+		if m["limit_headroom"] != c.headroom || m["limit_reserved"] != c.reserved || m["limit_blocked"] != c.blocked {
+			t.Errorf("%s: %v", c.name, m)
+		}
+	}
+}

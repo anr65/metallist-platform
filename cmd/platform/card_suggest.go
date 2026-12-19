@@ -34,6 +34,7 @@ type cardFacts struct {
 	Live, PanSaved                                         bool
 	Recent, GroupUses                                      int
 	TurnoverCents, WithdrawnMonthCents, Balance            int64
+	ReservedCents                                          int64 // expected payments of open requests from the last 7 days
 	LimitCents                                             sql.NullInt64
 	AddedAt, LastActivity                                  sql.NullTime
 	bankN, bankBlocked                                     float64
@@ -42,6 +43,7 @@ type cardFacts struct {
 
 // Headroom is how much more can still be withdrawn from the card this month
 // after its current balance; NULL limit means the bank limit is not set.
+// Balance is the last reported one plus later movements (cardFactsQuery).
 func (c cardFacts) limitHeadroom() (int64, bool) {
 	if !c.LimitCents.Valid {
 		return 0, false
@@ -51,6 +53,13 @@ func (c cardFacts) limitHeadroom() (int64, bool) {
 		balance = 0
 	}
 	return c.LimitCents.Int64 - c.WithdrawnMonthCents - balance, true
+}
+
+// freeHeadroom is the headroom left once open requests are paid. Decisions use
+// it; the form shows the headroom and the reserved part separately.
+func (c cardFacts) freeHeadroom() (int64, bool) {
+	headroom, ok := c.limitHeadroom()
+	return headroom - c.ReservedCents, ok
 }
 
 func (c cardFacts) stale(now time.Time) bool {
@@ -66,7 +75,7 @@ func (c cardFacts) blockers(now time.Time) []string {
 	if c.Live && c.GroupUses > 0 {
 		out = append(out, "live_used")
 	}
-	if headroom, ok := c.limitHeadroom(); ok && headroom < suggestExpectedPayment && !c.MonthEnd {
+	if headroom, ok := c.freeHeadroom(); ok && headroom < suggestExpectedPayment && !c.MonthEnd {
 		out = append(out, "limit")
 	}
 	if c.Recent >= suggestWeeklyCap {
@@ -90,7 +99,7 @@ func cardRiskLevel(c cardFacts) (string, []string) {
 		reasons = append(reasons, "большой накопленный оборот")
 		score++
 	}
-	if headroom, ok := c.limitHeadroom(); ok && headroom < 2*suggestExpectedPayment && !c.MonthEnd {
+	if headroom, ok := c.freeHeadroom(); ok && headroom < 2*suggestExpectedPayment && !c.MonthEnd {
 		reasons = append(reasons, "лимита снятий хватит на одну оплату")
 		score++
 	}
@@ -131,7 +140,13 @@ func moscowMonthStart(now time.Time) time.Time {
 
 // Usage is counted per balance group: a virtual card shares its plastic card's
 // bank account, so the bank sees payments and withdrawals together.
-// $1 = start of the 7-day window, $2 = start of the Moscow month.
+// $1 = start of the 7-day window, $2 = start of the Moscow month, $3 = expected
+// payment for an open request row without an amount.
+//
+// The ledger balance keeps withdrawals nobody recorded, so the group's last
+// reported balance replaces it, plus movements made after the report. A reversal
+// follows the entry it corrects: undoing an older entry moves no money. Registries
+// are dated by midnight, so on the report's own day their posting time decides.
 const cardFactsQuery = `WITH grp AS (
 	SELECT id, COALESCE(physical_card_id, id) AS g FROM cards
 ), posted AS (
@@ -139,7 +154,8 @@ const cardFactsQuery = `WITH grp AS (
 	FROM registry_rows rr JOIN registries r ON r.id=rr.registry_id JOIN grp ON grp.id=rr.card_id
 	WHERE r.status='posted' AND rr.amount_cents IS NOT NULL
 ), pending AS (
-	SELECT grp.g, count(*) FILTER (WHERE p.created_at >= $1) AS recent, count(*) AS n, max(p.created_at) AS last_at
+	SELECT grp.g, count(*) FILTER (WHERE p.created_at >= $1) AS recent, count(*) AS n, max(p.created_at) AS last_at,
+		COALESCE(sum(COALESCE(pr.planned_cents,$3::bigint)) FILTER (WHERE p.created_at >= $1),0)::bigint AS reserved
 	FROM payment_request_rows pr JOIN payment_requests p ON p.id=pr.request_id JOIN grp ON grp.id=pr.card_id
 	WHERE p.deleted_at IS NULL
 	  AND NOT EXISTS (SELECT 1 FROM registries x WHERE x.payment_request_id=p.id AND x.status<>'deleted')
@@ -151,14 +167,22 @@ const cardFactsQuery = `WITH grp AS (
 ), added AS (
 	SELECT grp.g, min(a.at) AS at FROM audit_events a JOIN grp ON grp.id=a.object_id
 	WHERE a.object_type='card' AND a.action='catalog_create' GROUP BY grp.g
+), reported AS (
+	SELECT DISTINCT ON (grp.g) grp.g, o.observed_cents, o.observed_at
+	FROM observations o JOIN grp ON grp.id=o.card_id
+	ORDER BY grp.g, o.observed_at DESC, o.created_at DESC, o.id DESC
 ), money AS (
 	SELECT grp.g,
-		COALESCE(sum(CASE WHEN p.side='debit' THEN p.amount_cents ELSE -p.amount_cents END),0)::bigint AS balance,
+		(COALESCE(rep.observed_cents,0) + COALESCE(sum(CASE WHEN p.side='debit' THEN p.amount_cents ELSE -p.amount_cents END) FILTER (WHERE
+			rep.g IS NULL OR COALESCE(o.occurred_at,j.occurred_at) > rep.observed_at
+			OR (COALESCE(o.event_type,j.event_type)='registry'
+				AND (COALESCE(o.occurred_at,j.occurred_at) AT TIME ZONE 'Europe/Moscow')::date = (rep.observed_at AT TIME ZONE 'Europe/Moscow')::date
+				AND COALESCE(o.posted_at,j.posted_at) > rep.observed_at)),0))::bigint AS balance,
 		COALESCE(sum(p.amount_cents) FILTER (WHERE p.side='credit' AND j.event_type='withdrawal' AND j.occurred_at >= $2),0)::bigint
 		- COALESCE(sum(p.amount_cents) FILTER (WHERE p.side='debit' AND o.event_type='withdrawal' AND o.occurred_at >= $2),0)::bigint AS withdrawn
 	FROM postings p JOIN journal_entries j ON j.id=p.entry_id JOIN grp ON grp.id=p.card_id
-	LEFT JOIN journal_entries o ON o.id=j.reversal_of
-	WHERE p.account='1100' GROUP BY grp.g
+	LEFT JOIN journal_entries o ON o.id=j.reversal_of LEFT JOIN reported rep ON rep.g=grp.g
+	WHERE p.account='1100' GROUP BY grp.g, rep.g, rep.observed_cents
 ), bank_stats AS (
 	SELECT c.bank_id, count(*) AS n, count(*) FILTER (WHERE c.status='blocked') AS blocked
 	FROM cards c JOIN grp ON grp.id=c.id WHERE c.status='blocked' OR EXISTS (SELECT 1 FROM usage u WHERE u.g=grp.g)
@@ -167,7 +191,7 @@ const cardFactsQuery = `WITH grp AS (
 SELECT c.id, c.mask, b.name, c.bank_id::text, grp.g::text, c.status,
 	COALESCE(prev.contact_name,''), COALESCE(prev.contact_phone,''), c.live, c.pan_ciphertext IS NOT NULL,
 	(COALESCE(u.recent,0) + COALESCE(pd.recent,0))::int, (COALESCE(u.n,0) + COALESCE(pd.n,0))::int,
-	COALESCE(u.turnover,0), COALESCE(mo.withdrawn,0), COALESCE(mo.balance,0), b.withdrawal_limit_cents,
+	COALESCE(u.turnover,0), COALESCE(mo.withdrawn,0), COALESCE(mo.balance,0), COALESCE(pd.reserved,0), b.withdrawal_limit_cents,
 	COALESCE(ad.at, u.first_paid),
 	GREATEST(COALESCE(ad.at, u.first_paid), u.last_paid, pd.last_at),
 	COALESCE(bs.n,0), COALESCE(bs.blocked,0)
@@ -180,7 +204,7 @@ WHERE `
 
 // loadCardFacts returns active cards with a stored PAN and their bank risk.
 func (a *App) loadCardFacts(now time.Time) ([]cardFacts, error) {
-	rows, e := a.db.Query(cardFactsQuery+requestableStatusSQL("c.", now)+" ORDER BY c.id", now.Add(-7*24*time.Hour), moscowMonthStart(now))
+	rows, e := a.db.Query(cardFactsQuery+requestableStatusSQL("c.", now)+" ORDER BY c.id", now.Add(-7*24*time.Hour), moscowMonthStart(now), int64(suggestExpectedPayment))
 	if e != nil {
 		return nil, e
 	}
@@ -189,7 +213,7 @@ func (a *App) loadCardFacts(now time.Time) ([]cardFacts, error) {
 	for rows.Next() {
 		var c cardFacts
 		if e = rows.Scan(&c.ID, &c.Mask, &c.Bank, &c.BankID, &c.Group, &c.Status, &c.FullName, &c.Phone, &c.Live, &c.PanSaved,
-			&c.Recent, &c.GroupUses, &c.TurnoverCents, &c.WithdrawnMonthCents, &c.Balance, &c.LimitCents,
+			&c.Recent, &c.GroupUses, &c.TurnoverCents, &c.WithdrawnMonthCents, &c.Balance, &c.ReservedCents, &c.LimitCents,
 			&c.AddedAt, &c.LastActivity, &c.bankN, &c.bankBlocked); e != nil {
 			return nil, e
 		}
@@ -247,13 +271,15 @@ func (a *App) suggestRequestCards(w http.ResponseWriter, r *http.Request, u User
 }
 
 func cardMarkers(c cardFacts, now time.Time) M {
-	out := M{"live": c.Live, "live_used": c.Live && c.GroupUses > 0, "stale": c.stale(now), "limit_headroom": nil, "withdrawal_limit": nil}
+	out := M{"live": c.Live, "live_used": c.Live && c.GroupUses > 0, "stale": c.stale(now), "limit_headroom": nil, "limit_reserved": nil, "withdrawal_limit": nil}
 	if headroom, ok := c.limitHeadroom(); ok {
 		if headroom < 0 {
 			headroom = 0
 		}
 		out["limit_headroom"], out["withdrawal_limit"] = rub(headroom), rub(c.LimitCents.Int64)
-		out["limit_blocked"] = headroom < suggestExpectedPayment && !c.MonthEnd
+		free, _ := c.freeHeadroom()
+		out["limit_reserved"] = rub(c.ReservedCents)
+		out["limit_blocked"] = free < suggestExpectedPayment && !c.MonthEnd
 	}
 	out["month_end"] = c.MonthEnd
 	out["status_limit"] = c.Status == "limit"
